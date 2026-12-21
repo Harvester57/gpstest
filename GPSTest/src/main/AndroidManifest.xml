@@ -15,6 +15,7 @@
 -->
 
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.android.gpstest">
 
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
@@ -36,7 +37,10 @@
         android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:theme="@style/AppTheme"
-        android:requestLegacyExternalStorage="true">
+        android:requestLegacyExternalStorage="true"
+        tools:targetApi="36"
+        android:enableOnBackInvokedCallback="true"
+        android:pageSizeCompat="enabled">
 
         <activity
             android:name=".ui.MainActivity"
@@ -58,6 +62,7 @@
         <activity
             android:name=".ui.Preferences"
             android:label="@string/pref_title"
+            android:theme="@style/AppTheme.NoActionBar"
             android:exported="true"
             android:noHistory="true">
             <intent-filter>
@@ -69,6 +74,7 @@
         <activity
             android:name=".ui.HelpActivity"
             android:label="@string/title_help"
+            android:theme="@style/AppTheme.NoActionBar"
             android:parentActivityName=".ui.MainActivity">
             <meta-data
                 android:name="android.support.PARENT_ACTIVITY"

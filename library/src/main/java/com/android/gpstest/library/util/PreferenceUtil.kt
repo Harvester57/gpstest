@@ -16,6 +16,8 @@ object PreferenceUtil {
     val METERS = "1"
     val METERS_PER_SECOND = "1"
     val KILOMETERS_PER_HOUR = "2"
+    val MILES_PER_HOUR = "3"
+    val KNOTS = "4"
 
     /**
      * Returns the minTime between location updates used for the LocationListener in milliseconds
@@ -85,6 +87,10 @@ object PreferenceUtil {
         return prefs.getBoolean(context.getString(R.string.pref_key_file_orientation_output), false);
     }
 
+    fun writeOsnmaToFile(context: Context, prefs: SharedPreferences): Boolean {
+        return prefs.getBoolean(context.getString(R.string.pref_key_file_osnma_output), false)
+    }
+
     fun injectTimeWhenLogging(context: Context, prefs: SharedPreferences): Boolean {
         return prefs.getBoolean(context.getString(R.string.pref_key_inject_time_when_logging), true);
     }
@@ -98,7 +104,10 @@ object PreferenceUtil {
     }
 
     fun isCsvLoggingEnabled(context: Context, prefs: SharedPreferences): Boolean {
-        return writeNmeaToFile(context, prefs) || writeMeasurementsToFile(context, prefs) || writeNavMessageToFile(context, prefs) || writeLocationToFile(context, prefs) || writeAntennaInfoToFileCsv(context, prefs) || writeStatusToFile(context, prefs) || writeOrientationToFile(context, prefs)
+        return writeNmeaToFile(context, prefs) || writeMeasurementsToFile(context, prefs) ||
+                writeNavMessageToFile(context, prefs) || writeLocationToFile(context, prefs) ||
+                writeAntennaInfoToFileCsv(context, prefs) || writeStatusToFile(context, prefs) ||
+                writeOrientationToFile(context, prefs) || writeOsnmaToFile(context, prefs)
     }
 
     fun isJsonLoggingEnabled(context: Context, prefs: SharedPreferences): Boolean {

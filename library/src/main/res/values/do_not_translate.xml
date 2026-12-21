@@ -39,9 +39,11 @@
     <string name="gps_speed_value_meters_sec">%1$.1f m/s</string>
     <string name="gps_speed_value_kilometers_hour">%1$.1f km/h</string>
     <string name="gps_speed_value_miles_hour">%1$.1f mph</string>
+    <string name="gps_speed_value_knots">%1$.1f kt</string>
     <string name="gps_speed_acc_value_meters_sec">%1$.1f m/s</string>
     <string name="gps_speed_acc_value_km_hour">%1$.1f km/h</string>
     <string name="gps_speed_acc_value_miles_hour">%1$.1f mph</string>
+    <string name="gps_speed_acc_value_knots">%1$.1f kt</string>
     <string name="gps_bearing_value">%1$.1f\u00B0</string>
     <string name="gps_bearing_acc_value">%1$.1f\u00B0</string>
     <string name="gps_num_sats_value">%1$d/%2$d/%3$d</string>
@@ -112,6 +114,7 @@
     <string name="pref_key_file_location_output">file_location_output</string>
     <string name="pref_key_file_gnss_status_output">file_gnss_status_output</string>
     <string name="pref_key_file_orientation_output">file_orientation_output</string>
+    <string name="pref_key_file_osnma_output">file_osnma_output</string>
     <string name="pref_key_inject_time_when_logging">inject_time_when_logging</string>
     <string name="pref_key_inject_psds_when_logging">inject_psds_when_logging</string>
 
@@ -121,6 +124,7 @@
     <string name="pref_key_never_show_clear_assist_warning">never_show_clear_assist_warning</string>
     <string name="pref_key_coordinate_format">coordinate_format</string>
     <string name="pref_key_share_include_altitude">share_include_altitude</string>
+    <string name="pref_key_share_include_timestamp">share_include_timestamp</string>
 
     <string name="pref_key_never_show_qr_code_instructions">never_show_qr_code_instructions</string>
     <string name="pref_key_preferred_distance_units_v2">preference_distance_units_v2</string>
@@ -210,12 +214,14 @@
         <item>@string/preferences_preferred_speed_units_option_meters_per_second</item>
         <item>@string/preferences_preferred_speed_units_option_kilometers_per_hour</item>
         <item>@string/preferences_preferred_speed_units_option_miles_per_hour</item>
+        <item>@string/preferences_preferred_speed_units_option_knots</item>
     </string-array>
 
     <string-array name="preferred_speed_units_values">
         <item>1</item>
         <item>2</item>
         <item>3</item>
+        <item>4</item>
     </string-array>
 
     <!-- Supported languages, must stay in-order with language_values -->
@@ -281,6 +287,18 @@
     <string name="preferences_coordinate_format_dd_key">dd</string>
     <string name="preferences_coordinate_format_dms_key">dms</string>
     <string name="preferences_coordinate_format_ddm_key">ddm</string>
+
+    <!-- Galileo OSNMA -->
+    <string name="pref_key_osnma_category">osnma_category</string>
+    <string name="pref_key_osnma_enabled">osnma_enabled</string>
+    <string name="pref_key_osnma_import">osnma_import</string>
+    <string name="pref_key_osnma_clear">osnma_clear</string>
+    <string name="pref_key_osnma_public_keys">osnma_public_keys</string>
+    <string name="pref_key_osnma_merkle_root">osnma_merkle_root</string>
+    <string name="pref_key_osnma_revoked_merkle_root">osnma_revoked_merkle_root</string>
+    <string name="pref_key_osnma_inav_seen">osnma_inav_seen</string>
+    <string name="pref_key_osnma_tesla_key">osnma_tesla_key</string>
+    <string name="pref_key_osnma_dsm">osnma_dsm</string>
 
     <!-- Google Sheets URL for device properties -->
     <string name="device_properties_upload_url">https://script.google.com/macros/s/AKfycbx2yxZwWTIUpC2q6xfRNwuRNjJQ6yfKSTCjYaSDWkBrJWe2ViA/exec</string>

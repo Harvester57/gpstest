@@ -133,13 +133,15 @@ class SharedSensorManager constructor(
         try {
             if (SatelliteUtils.isRotationVectorSensorSupported(context)) {
                 // Use the modern rotation vector sensors
-                val vectorSensor: Sensor =
+                val vectorSensor: Sensor? =
                     sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-                sensorManager.registerListener(
-                    callback,
-                    vectorSensor,
-                    ROT_VECTOR_SENSOR_DELAY_MICROS
-                )
+                if (vectorSensor != null) {
+                    sensorManager.registerListener(
+                        callback,
+                        vectorSensor,
+                        ROT_VECTOR_SENSOR_DELAY_MICROS
+                    )
+                }
             } else if (SatelliteUtils.isOrientationSensorSupported(context)) {
                 // Use the legacy orientation sensors
                 val sensor: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ORIENTATION)
@@ -157,7 +159,7 @@ class SharedSensorManager constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Exception in sensor flow: $e")
-            close(e) // in case of exception, close the Flow
+            close() // in case of exception, close the Flow
         }
 
         awaitClose {

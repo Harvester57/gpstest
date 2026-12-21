@@ -3,7 +3,6 @@ package com.android.gpstest.ui.share
 import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.location.Address
 import android.location.Geocoder
 import android.location.Location
 import android.location.LocationManager
@@ -32,6 +31,8 @@ import com.android.gpstest.library.util.PreferenceUtils
 import com.android.gpstest.library.util.SatelliteUtils
 import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.io.IOException
 
@@ -67,19 +68,18 @@ class UploadDeviceInfoFragment : Fragment() {
             upload.visibility = View.VISIBLE
             uploadNoLocationTextView.visibility = View.GONE
 
-            if (Geocoder.isPresent()) {
-                val geocoder = Geocoder(requireContext())
-                var addresses: List<Address>? = emptyList()
-                try {
-                    addresses = geocoder.getFromLocation(location.latitude, location.longitude, 1)
-                } catch (ioe: IOException) {
-                    Log.e(TAG, "Error getting address from location via geocoder: " + ioe)
-                } catch (iae: IllegalArgumentException) {
-                    Log.e(TAG, "Invalid lat/lon when getting address from location via geocoder: " + iae)
+            upload.isEnabled = false
+            val context = requireContext().applicationContext
+            viewLifecycleOwner.lifecycle.coroutineScope.launch {
+                userCountry = lookupUploadCountry {
+                    if (Geocoder.isPresent()) {
+                        Geocoder(context).getFromLocation(location.latitude, location.longitude, 1)
+                            ?.firstOrNull()?.countryCode
+                    } else {
+                        null
+                    }
                 }
-                if (!addresses.isNullOrEmpty()) {
-                    userCountry = addresses.get(0).countryCode
-                }
+                upload.isEnabled = true
             }
         }
 
@@ -88,7 +88,7 @@ class UploadDeviceInfoFragment : Fragment() {
             var versionCode = ""
             try {
                 val info: PackageInfo = Application.app.packageManager.getPackageInfo(Application.app.packageName, 0)
-                versionName = info.versionName
+                versionName = info.versionName ?: ""
                 versionCode = info.versionCode.toString()
             } catch (e: PackageManager.NameNotFoundException) {
                 e.printStackTrace()
@@ -150,7 +150,7 @@ class UploadDeviceInfoFragment : Fragment() {
             val antennaCfs: String
             if (gnssAntennaInfo.equals(Application.app.getString(R.string.capability_value_supported))) {
                 numAntennas = PreferenceUtils.getInt(Application.app.getString(R.string.capability_key_num_antenna), -1, prefs).toString()
-                antennaCfs = PreferenceUtils.getString(Application.app.getString(R.string.capability_key_antenna_cf), prefs)
+                antennaCfs = PreferenceUtils.getString(Application.app.getString(R.string.capability_key_antenna_cf), prefs) ?: ""
             } else {
                 numAntennas = ""
                 antennaCfs = ""
@@ -220,5 +220,17 @@ class UploadDeviceInfoFragment : Fragment() {
                 }
             }
         }
+    }
+}
+
+internal suspend fun lookupUploadCountry(lookup: () -> String?): String = withContext(Dispatchers.IO) {
+    try {
+        lookup().orEmpty()
+    } catch (ioe: IOException) {
+        Log.e(UploadDeviceInfoFragment.TAG, "Error getting address from location via geocoder: " + ioe)
+        ""
+    } catch (iae: IllegalArgumentException) {
+        Log.e(UploadDeviceInfoFragment.TAG, "Invalid lat/lon when getting address from location via geocoder: " + iae)
+        ""
     }
 }
