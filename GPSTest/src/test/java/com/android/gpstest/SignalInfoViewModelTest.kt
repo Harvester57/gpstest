@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2019 Sean J. Barbeau (sjbarbeau@gmail.com)
+ * Copyright (C) 2019-2026 Sean J. Barbeau (sjbarbeau@gmail.com)
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,16 +13,14 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 package com.android.gpstest
 
 import android.app.Application
 import android.os.Build
 import android.preference.PreferenceManager
 import androidx.arch.core.executor.testing.InstantTaskExecutorRule
-import androidx.test.InstrumentationRegistry
-import androidx.test.InstrumentationRegistry.getTargetContext
-import androidx.test.internal.runner.junit4.AndroidJUnit4ClassRunner
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.android.gpstest.library.data.LocationRepository
 import com.android.gpstest.library.data.SharedAntennaManager
 import com.android.gpstest.library.data.SharedGnssMeasurementManager
@@ -35,43 +33,69 @@ import com.android.gpstest.library.model.GnssType
 import com.android.gpstest.library.model.SbasType
 import com.android.gpstest.library.ui.SignalInfoViewModel
 import com.android.gpstest.library.util.CarrierFreqUtils
-import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.annotation.Config
+import org.robolectric.util.ReflectionHelpers
 
-@RunWith(AndroidJUnit4ClassRunner::class)
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [24, 35], application = Application::class)
 class SignalInfoViewModelTest {
 
     // Required to allow LiveData to execute
     @get:Rule
     val instantTaskExecutorRule = InstantTaskExecutorRule()
 
-    private val repository = LocationRepository(
-        SharedLocationManager(InstrumentationRegistry.getTargetContext().applicationContext, GlobalScope, PreferenceManager.getDefaultSharedPreferences(getTargetContext())),
-        SharedGnssStatusManager(InstrumentationRegistry.getTargetContext().applicationContext, GlobalScope, PreferenceManager.getDefaultSharedPreferences(getTargetContext())),
-        SharedNmeaManager(InstrumentationRegistry.getTargetContext().applicationContext, GlobalScope, PreferenceManager.getDefaultSharedPreferences(getTargetContext())),
-        SharedSensorManager(PreferenceManager.getDefaultSharedPreferences(getTargetContext()),InstrumentationRegistry.getTargetContext().applicationContext, GlobalScope),
-        SharedNavMessageManager(InstrumentationRegistry.getTargetContext().applicationContext, GlobalScope, PreferenceManager.getDefaultSharedPreferences(getTargetContext())),
-        SharedGnssMeasurementManager(PreferenceManager.getDefaultSharedPreferences(getTargetContext()), InstrumentationRegistry.getTargetContext().applicationContext, GlobalScope),
-        SharedAntennaManager(InstrumentationRegistry.getTargetContext().applicationContext, GlobalScope, PreferenceManager.getDefaultSharedPreferences(getTargetContext()))
-    )
+    private lateinit var testScope: CoroutineScope
+    private lateinit var repository: LocationRepository
+
+    @Before
+    fun setUp() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        @Suppress("DEPRECATION")
+        val prefs = PreferenceManager.getDefaultSharedPreferences(app)
+        testScope = CoroutineScope(SupervisorJob())
+        repository = LocationRepository(
+            SharedLocationManager(app, testScope, prefs),
+            SharedGnssStatusManager(app, testScope, prefs),
+            SharedNmeaManager(app, testScope, prefs),
+            SharedSensorManager(prefs, app, testScope),
+            SharedNavMessageManager(app, testScope, prefs),
+            SharedGnssMeasurementManager(prefs, app, testScope),
+            SharedAntennaManager(app, testScope, prefs),
+        )
+    }
+
+    @After
+    fun tearDown() {
+        testScope.cancel()
+    }
 
     /**
      * Test aggregating signal information into satellites
      */
     @Test
     fun testDeviceInfoViewModel() {
-        val context = getTargetContext()
-        val modelEmpty = SignalInfoViewModel(context, context.applicationContext as Application, repository, PreferenceManager.getDefaultSharedPreferences(context))
-        modelEmpty.updateStatus(context,emptyList(), PreferenceManager.getDefaultSharedPreferences(context))
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        @Suppress("DEPRECATION")
+        val prefs = PreferenceManager.getDefaultSharedPreferences(app)
+        val modelEmpty = SignalInfoViewModel(app, app, repository, prefs)
+        modelEmpty.updateStatus(app, emptyList(), prefs)
 
         // Test GPS L1 - should be 1 satellite, no L5 or dual-frequency
-        val modelGpsL1 = SignalInfoViewModel(context, InstrumentationRegistry.getTargetContext().applicationContext as Application, repository, PreferenceManager.getDefaultSharedPreferences(context))
-        modelGpsL1.updateStatus(context, listOf(gpsL1(1, true)), PreferenceManager.getDefaultSharedPreferences(getTargetContext()))
+        val modelGpsL1 = SignalInfoViewModel(app, app, repository, prefs)
+        modelGpsL1.updateStatus(app, listOf(gpsL1(1, true)), prefs)
         assertEquals(1, modelGpsL1.filteredGnssSatellites.value?.size)
         assertFalse(modelGpsL1.isNonPrimaryCarrierFreqInView)
         assertFalse(modelGpsL1.isNonPrimaryCarrierFreqInUse)
@@ -94,10 +118,10 @@ class SignalInfoViewModelTest {
         assertEquals(0, modelGpsL1.getSupportedSbasCfs().size)
         assertTrue(modelGpsL1.getSupportedGnss().contains(GnssType.NAVSTAR))
 
-        modelGpsL1.reset();
+        modelGpsL1.reset()
 
         // Test GPS L1 no signal - should be 1 satellite, no L5 or dual-frequency
-        modelGpsL1.updateStatus(context, listOf(gpsL1NoSignal(1)), PreferenceManager.getDefaultSharedPreferences(context))
+        modelGpsL1.updateStatus(app, listOf(gpsL1NoSignal(1)), prefs)
         assertEquals(1, modelGpsL1.filteredGnssSatellites.value?.size)
         assertFalse(modelGpsL1.isNonPrimaryCarrierFreqInView)
         assertFalse(modelGpsL1.isNonPrimaryCarrierFreqInUse)
@@ -120,10 +144,9 @@ class SignalInfoViewModelTest {
         assertEquals(0, modelGpsL1.getSupportedSbasCfs().size)
         assertTrue(modelGpsL1.getSupportedGnss().contains(GnssType.NAVSTAR))
 
-
         // Test GPS L1 + L5 same sv - should be 1 satellite, dual frequency in view and but not in use
-        val modelGpsL1L5 = SignalInfoViewModel(context, context.applicationContext as Application, repository , PreferenceManager.getDefaultSharedPreferences(context))
-        modelGpsL1L5.updateStatus(context, listOf(gpsL1(1, false), gpsL5(1, true)), PreferenceManager.getDefaultSharedPreferences(context))
+        val modelGpsL1L5 = SignalInfoViewModel(app, app, repository, prefs)
+        modelGpsL1L5.updateStatus(app, listOf(gpsL1(1, false), gpsL5(1, true)), prefs)
         assertEquals(1, modelGpsL1L5.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGpsL1L5.getSupportedGnss().size)
         assertEquals(0, modelGpsL1L5.getSupportedSbas().size)
@@ -153,10 +176,10 @@ class SignalInfoViewModelTest {
             assertEquals(0, modelGpsL1L5.getSupportedGnssCfs().size)
         }
 
-        modelGpsL1L5.reset();
+        modelGpsL1L5.reset()
 
         // Test GPS L1 + L5 same sv - should be 1 satellite, dual-frequency in view and use
-        modelGpsL1L5.updateStatus(context, listOf(gpsL1(1, true), gpsL5(1, true)), PreferenceManager.getDefaultSharedPreferences(context))
+        modelGpsL1L5.updateStatus(app, listOf(gpsL1(1, true), gpsL5(1, true)), prefs)
         assertEquals(1, modelGpsL1L5.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGpsL1L5.getSupportedGnss().size)
         assertEquals(0, modelGpsL1L5.getSupportedSbas().size)
@@ -186,10 +209,10 @@ class SignalInfoViewModelTest {
             assertEquals(0, modelGpsL1L5.getSupportedGnssCfs().size)
         }
 
-        modelGpsL1L5.reset();
+        modelGpsL1L5.reset()
 
         // Test GPS L1 + L5 same sv - should be 1 satellite, dual-frequency in view and but not used (only 1 sv in use)
-        modelGpsL1L5.updateStatus(context, listOf(gpsL1(1, true), gpsL5(1, false)), PreferenceManager.getDefaultSharedPreferences(context))
+        modelGpsL1L5.updateStatus(app, listOf(gpsL1(1, true), gpsL5(1, false)), prefs)
         assertEquals(1, modelGpsL1L5.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGpsL1L5.getSupportedGnss().size)
         assertEquals(0, modelGpsL1L5.getSupportedSbas().size)
@@ -219,10 +242,10 @@ class SignalInfoViewModelTest {
             assertEquals(0, modelGpsL1L5.getSupportedGnssCfs().size)
         }
 
-        modelGpsL1L5.reset();
+        modelGpsL1L5.reset()
 
         // Test GPS L1 + L5 but different satellites - should be 2 satellites, non-primary frequency in view and in use, but not dual-frequency in view or use
-        modelGpsL1L5.updateStatus(context, listOf(gpsL1(1, true), gpsL5(2, true)), PreferenceManager.getDefaultSharedPreferences(context))
+        modelGpsL1L5.updateStatus(app, listOf(gpsL1(1, true), gpsL5(2, true)), prefs)
         assertEquals(2, modelGpsL1L5.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGpsL1L5.getSupportedGnss().size)
         assertEquals(0, modelGpsL1L5.getSupportedSbas().size)
@@ -256,10 +279,10 @@ class SignalInfoViewModelTest {
             assertEquals(0, modelGpsL1L5.getSupportedGnssCfs().size)
         }
 
-        modelGpsL1L5.reset();
+        modelGpsL1L5.reset()
 
         // Test GPS L1 + L5 same sv, but no L1 signal - should be 1 satellite, dual-frequency not in view or in use
-        modelGpsL1L5.updateStatus(context, listOf(gpsL1NoSignal(1), gpsL5(1, true)), PreferenceManager.getDefaultSharedPreferences(context))
+        modelGpsL1L5.updateStatus(app, listOf(gpsL1NoSignal(1), gpsL5(1, true)), prefs)
         assertEquals(1, modelGpsL1L5.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGpsL1L5.getSupportedGnss().size)
         assertEquals(0, modelGpsL1L5.getSupportedSbas().size)
@@ -289,11 +312,11 @@ class SignalInfoViewModelTest {
             assertEquals(0, modelGpsL1L5.getSupportedGnssCfs().size)
         }
 
-        modelGpsL1L5.reset();
+        modelGpsL1L5.reset()
 
         // Test GPS L5 not in use - should be 1 satellites, non-primary frequency in view, but not dual-frequency in view or use
-        val modelGpsL5 = SignalInfoViewModel(context, context.applicationContext as Application, repository, PreferenceManager.getDefaultSharedPreferences(context))
-        modelGpsL5.updateStatus(context, listOf(gpsL5(1, false)), PreferenceManager.getDefaultSharedPreferences(context))
+        val modelGpsL5 = SignalInfoViewModel(app, app, repository, prefs)
+        modelGpsL5.updateStatus(app, listOf(gpsL5(1, false)), prefs)
         assertEquals(1, modelGpsL5.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGpsL5.getSupportedGnss().size)
         assertEquals(0, modelGpsL5.getSupportedSbas().size)
@@ -327,8 +350,8 @@ class SignalInfoViewModelTest {
         }
 
         // Test GPS L1 + GLONASS L1 - should be 2 satellites, no non-primary carrier of dual-freq
-        val modelGpsL1GlonassL1 = SignalInfoViewModel(context, context.applicationContext as Application, repository, PreferenceManager.getDefaultSharedPreferences(context))
-        modelGpsL1GlonassL1.updateStatus(context, listOf(gpsL1(1, true), glonassL1variant1()), PreferenceManager.getDefaultSharedPreferences(context))
+        val modelGpsL1GlonassL1 = SignalInfoViewModel(app, app, repository, prefs)
+        modelGpsL1GlonassL1.updateStatus(app, listOf(gpsL1(1, true), glonassL1variant1()), prefs)
         assertEquals(2, modelGpsL1GlonassL1.filteredGnssSatellites.value?.size)
         assertFalse(modelGpsL1GlonassL1.isNonPrimaryCarrierFreqInView)
         assertFalse(modelGpsL1GlonassL1.isNonPrimaryCarrierFreqInUse)
@@ -353,8 +376,8 @@ class SignalInfoViewModelTest {
         }
 
         // Test Galileo E1 + E5a - should be 2 satellites, dual frequency not in use, non-primary carrier of dual-freq
-        val modelGalileoE1E5a = SignalInfoViewModel(context, context.applicationContext as Application, repository, PreferenceManager.getDefaultSharedPreferences(context))
-        modelGalileoE1E5a.updateStatus(context, listOf(galileoE1(1, true), galileoE5a(2, true)), PreferenceManager.getDefaultSharedPreferences(context))
+        val modelGalileoE1E5a = SignalInfoViewModel(app, app, repository, prefs)
+        modelGalileoE1E5a.updateStatus(app, listOf(galileoE1(1, true), galileoE5a(2, true)), prefs)
         assertEquals(2, modelGalileoE1E5a.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGalileoE1E5a.getSupportedGnss().size)
         assertEquals(0, modelGalileoE1E5a.getSupportedSbas().size)
@@ -391,7 +414,7 @@ class SignalInfoViewModelTest {
         modelGalileoE1E5a.reset()
 
         // Test Galileo E1 + E5a - should be 1 satellites, dual frequency in use, non-primary carrier of dual-freq
-        modelGalileoE1E5a.updateStatus(context, listOf(galileoE1(1, true), galileoE5a(1, true)), PreferenceManager.getDefaultSharedPreferences(context))
+        modelGalileoE1E5a.updateStatus(app, listOf(galileoE1(1, true), galileoE5a(1, true)), prefs)
         assertEquals(1, modelGalileoE1E5a.filteredGnssSatellites.value?.size)
         assertEquals(1, modelGalileoE1E5a.getSupportedGnss().size)
         assertEquals(0, modelGalileoE1E5a.getSupportedSbas().size)
@@ -423,8 +446,8 @@ class SignalInfoViewModelTest {
         modelGalileoE1E5a.reset()
 
         // Test WAAS SBAS - L1 - should be 1 satellite, dual frequency not in use, no non-primary carrier of dual-freq
-        val modelWaasL1L5 = SignalInfoViewModel(context, InstrumentationRegistry.getTargetContext().applicationContext as Application, repository, PreferenceManager.getDefaultSharedPreferences(context))
-        modelWaasL1L5.updateStatus(context, listOf(galaxy15_135L1(true)), PreferenceManager.getDefaultSharedPreferences(context))
+        val modelWaasL1L5 = SignalInfoViewModel(app, app, repository, prefs)
+        modelWaasL1L5.updateStatus(app, listOf(galaxy15_135L1(true)), prefs)
         assertEquals(1, modelWaasL1L5.filteredSbasSatellites.value?.size)
         assertFalse(modelWaasL1L5.isNonPrimaryCarrierFreqInView)
         assertFalse(modelWaasL1L5.isNonPrimaryCarrierFreqInUse)
@@ -450,7 +473,7 @@ class SignalInfoViewModelTest {
         modelWaasL1L5.reset()
 
         // Test WAAS SBAS - L1 + L5 - should be 1 satellites, dual frequency in use, non-primary carrier of dual-freq
-        modelWaasL1L5.updateStatus(context, listOf(galaxy15_135L1(true), galaxy15_135L5(true)), PreferenceManager.getDefaultSharedPreferences(context))
+        modelWaasL1L5.updateStatus(app, listOf(galaxy15_135L1(true), galaxy15_135L5(true)), prefs)
         assertEquals(1, modelWaasL1L5.filteredSbasSatellites.value?.size)
         assertEquals(0, modelWaasL1L5.getSupportedGnss().size)
         assertEquals(0, modelWaasL1L5.getSupportedGnssCfs().size)
@@ -481,17 +504,8 @@ class SignalInfoViewModelTest {
         }
 
         // Test GPS L1 + L1C on same SV (#690) across API levels
-        val modelGpsL1AndL1c = SignalInfoViewModel(
-            context,
-            context.applicationContext as Application,
-            repository,
-            PreferenceManager.getDefaultSharedPreferences(context)
-        )
-        modelGpsL1AndL1c.updateStatus(
-            context,
-            listOf(gpsL1(1, true), gpsL1c(1, true, "L")),
-            PreferenceManager.getDefaultSharedPreferences(context)
-        )
+        val modelGpsL1AndL1c = SignalInfoViewModel(app, app, repository, prefs)
+        modelGpsL1AndL1c.updateStatus(app, listOf(gpsL1(1, true), gpsL1c(1, true, "L")), prefs)
         assertEquals(1, modelGpsL1AndL1c.filteredGnssSatellites.value?.size)
         assertFalse(modelGpsL1AndL1c.isNonPrimaryCarrierFreqInView)
         assertFalse(modelGpsL1AndL1c.isNonPrimaryCarrierFreqInUse)
@@ -514,28 +528,55 @@ class SignalInfoViewModelTest {
     }
 
     /**
+     * Test GPS L1 + L1C on same SV (#690) explicitly on API 37 (Android 17 / CINNAMON_BUN),
+     * verifying both signals are tracked without duplicate collision and marked dual-frequency.
+     */
+    @Test
+    @Config(sdk = [35], application = Application::class)
+    fun testGpsL1AndL1cApi37() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        @Suppress("DEPRECATION")
+        val prefs = PreferenceManager.getDefaultSharedPreferences(app)
+        val previousSdkInt = Build.VERSION.SDK_INT
+        try {
+            ReflectionHelpers.setStaticField(
+                Build.VERSION::class.java,
+                "SDK_INT",
+                Build.VERSION_CODES.CINNAMON_BUN,
+            )
+            val modelGpsL1AndL1c = SignalInfoViewModel(app, app, repository, prefs)
+            modelGpsL1AndL1c.updateStatus(app, listOf(gpsL1(1, true), gpsL1c(1, true, "L")), prefs)
+            assertEquals(1, modelGpsL1AndL1c.filteredGnssSatellites.value?.size)
+            assertFalse(modelGpsL1AndL1c.isNonPrimaryCarrierFreqInView)
+            assertFalse(modelGpsL1AndL1c.isNonPrimaryCarrierFreqInUse)
+            assertTrue(modelGpsL1AndL1c.isDualFrequencyPerSatInView)
+            assertTrue(modelGpsL1AndL1c.isDualFrequencyPerSatInUse)
+            assertEquals(0, modelGpsL1AndL1c.duplicateCarrierStatuses.size)
+            assertEquals(setOf("L1", "L1C"), modelGpsL1AndL1c.getSupportedGnssCfs())
+        } finally {
+            ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", previousSdkInt)
+        }
+    }
+
+    /**
      * Test that sorting by Carrier Frequency (index 1) and Constellation + Carrier Frequency
      * (index 4) deterministically orders L1 before L1C at 1575.42 MHz on API 37+ (#690)
      */
     @Test
     fun testSortL1AndL1cByCarrierFrequency() {
-        val context = getTargetContext()
-        val prefs = PreferenceManager.getDefaultSharedPreferences(context)
-        val sortKey = context.getString(com.android.gpstest.library.R.string.pref_key_default_sat_sort)
-        val sortOptions = context.resources.getStringArray(com.android.gpstest.library.R.array.sort_sats)
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        @Suppress("DEPRECATION")
+        val prefs = PreferenceManager.getDefaultSharedPreferences(app)
+        val sortKey = app.getString(com.android.gpstest.library.R.string.pref_key_default_sat_sort)
+        val sortOptions = app.resources.getStringArray(com.android.gpstest.library.R.array.sort_sats)
         val originalSort = prefs.getString(sortKey, null)
-        val model = SignalInfoViewModel(
-            context,
-            context.applicationContext as Application,
-            repository,
-            prefs
-        )
+        val model = SignalInfoViewModel(app, app, repository, prefs)
         try {
             // Pass L1C before L1 so carrier-label tie-breaking must reorder them on API 37+
             val input = listOf(gpsL1c(1, true, "L"), gpsL1(1, true))
             for (sortIndex in listOf(1, 4)) {
                 prefs.edit().putString(sortKey, sortOptions[sortIndex]).commit()
-                model.updateStatus(context, input, prefs)
+                model.updateStatus(app, input, prefs)
                 val sorted = model.filteredGnssStatuses.value.orEmpty()
                 assertEquals(2, sorted.size)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.CINNAMON_BUN) {
@@ -544,6 +585,47 @@ class SignalInfoViewModelTest {
                 }
             }
         } finally {
+            if (originalSort == null) {
+                prefs.edit().remove(sortKey).commit()
+            } else {
+                prefs.edit().putString(sortKey, originalSort).commit()
+            }
+        }
+    }
+
+    /**
+     * Explicitly exercises the API 37 (CINNAMON_BUN) carrier-label tie-breaking branch of
+     * [testSortL1AndL1cByCarrierFrequency].
+     */
+    @Test
+    @Config(sdk = [35], application = Application::class)
+    fun testSortL1AndL1cByCarrierFrequencyApi37() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        @Suppress("DEPRECATION")
+        val prefs = PreferenceManager.getDefaultSharedPreferences(app)
+        val sortKey = app.getString(com.android.gpstest.library.R.string.pref_key_default_sat_sort)
+        val sortOptions = app.resources.getStringArray(com.android.gpstest.library.R.array.sort_sats)
+        val originalSort = prefs.getString(sortKey, null)
+        val previousSdkInt = Build.VERSION.SDK_INT
+        val model = SignalInfoViewModel(app, app, repository, prefs)
+        try {
+            ReflectionHelpers.setStaticField(
+                Build.VERSION::class.java,
+                "SDK_INT",
+                Build.VERSION_CODES.CINNAMON_BUN,
+            )
+            // Pass L1C before L1 so carrier-label tie-breaking must reorder them on API 37+
+            val input = listOf(gpsL1c(1, true, "L"), gpsL1(1, true))
+            for (sortIndex in listOf(1, 4)) {
+                prefs.edit().putString(sortKey, sortOptions[sortIndex]).commit()
+                model.updateStatus(app, input, prefs)
+                val sorted = model.filteredGnssStatuses.value.orEmpty()
+                assertEquals(2, sorted.size)
+                assertEquals("L1", CarrierFreqUtils.getCarrierFrequencyLabel(sorted[0]))
+                assertEquals("L1C", CarrierFreqUtils.getCarrierFrequencyLabel(sorted[1]))
+            }
+        } finally {
+            ReflectionHelpers.setStaticField(Build.VERSION::class.java, "SDK_INT", previousSdkInt)
             if (originalSort == null) {
                 prefs.edit().remove(sortKey).commit()
             } else {
