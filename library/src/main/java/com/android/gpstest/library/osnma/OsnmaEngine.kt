@@ -45,7 +45,8 @@ class OsnmaEngine internal constructor(
     storedKey: StoredTeslaKey? = null,
     storedDsm: String? = null,
     builtInKroots: List<BuiltInKroot> = emptyList(),
-    private val config: OsnmaConfig
+    private val config: OsnmaConfig,
+    storedNavData: String? = null
 ) {
 
     constructor(
@@ -59,10 +60,12 @@ class OsnmaEngine internal constructor(
         /** DSM bytes collected in an earlier session (see [exportDsm]) */
         storedDsm: String? = null,
         /** Signed DSM-KROOT messages known in advance, verified before use (see [BuiltInKroot]) */
-        builtInKroots: List<BuiltInKroot> = emptyList()
+        builtInKroots: List<BuiltInKroot> = emptyList(),
+        /** Navigation data collected in an earlier session (see [exportNavData]) */
+        storedNavData: String? = null
     ) : this(
         merkleRoot, initialKeys, listener, timeSync, storedKey, storedDsm, builtInKroots,
-        OsnmaConfig()
+        OsnmaConfig(), storedNavData
     )
 
     interface Listener {
@@ -161,6 +164,7 @@ class OsnmaEngine internal constructor(
     private val heldBackDsm = LinkedHashMap<Int, HeldBackDsm>()
 
     // Status tracking
+    private var sessionStartGst: Gst? = null
     private var latestGst: Gst? = null
     private var lastHeader: NmaHeader? = null
     private var lastHeaderAuthenticated = false
@@ -172,7 +176,13 @@ class OsnmaEngine internal constructor(
     private val optStats = OsnmaOptimizationStats()
 
     /** Verified tag bits for one version of a satellite's data, and who sent the tags */
-    private class AuthRecord(val data: ByteArray, var bits: Int, var lastGst: Gst) {
+    private class AuthRecord(
+        val data: ByteArray,
+        var bits: Int,
+        var lastGst: Gst,
+        var fromLive: Boolean = false,
+        var fromStored: Boolean = false
+    ) {
         val by = sortedSetOf<Int>()
     }
 
@@ -205,6 +215,9 @@ class OsnmaEngine internal constructor(
             warmStart = true
         }
         storedDsm?.let { dsmAssembler.import(it) }
+        if (config.navDataCandidates) {
+            storedNavData?.let { navData.importStoredNavData(it) }
+        }
     }
 
     /**
@@ -244,6 +257,17 @@ class OsnmaEngine internal constructor(
      */
     fun exportDsm(): String = dsmAssembler.export()
 
+    /**
+     * Complete navigation data blocks collected so far, so that a later session can verify OSNMA
+     * tags against them as untrusted candidates before the full ephemeris arrives again.
+     */
+    fun exportNavData(): String =
+        if (config.navDataCandidates && !alertReceived) {
+            navData.exportNavData(latestGst?.subframe())
+        } else {
+            ""
+        }
+
     // ------------------------------------------------------------------------------------------
     // Input
     // ------------------------------------------------------------------------------------------
@@ -275,6 +299,12 @@ class OsnmaEngine internal constructor(
             return false
         }
         stats.pages++
+        if (timeCertain && sessionStartGst == null) {
+            sessionStartGst = gst
+            if (config.navDataCandidates) {
+                navData.pruneStoredAtSessionStart(gst.subframe())
+            }
+        }
         if (latestGst.let { it == null || gst > it }) latestGst = gst
         val sat = satellites.getOrPut(svn) { SatTracking() }
         sat.lastPageGst = gst
@@ -865,6 +895,7 @@ class OsnmaEngine internal constructor(
         pendingKroots.clear()
         warmStart = false
         heldBackDsm.clear()
+        navData.clearStored()
         listener?.onAlertMessage()
     }
 
@@ -1327,43 +1358,121 @@ class OsnmaEngine internal constructor(
         }
         val nav = if (isTiming) navData.timing(prnd, gstNav) else navData.cedAndStatus(prnd, gstNav)
         // The cut-off point (COP) limits how old the authenticated data can be
-        if (nav == null || nav.maxAge + 1 > cop) return
-        val ok = key.verifyTag(
-            mack.data, tagOffset, tagLength, gstTag, tagPrnd, prna, ctr, nmaStatus, nav.bits,
-            navBits
-        )
-        val sat = satellites.getOrPut(prnd) { SatTracking() }
-        if (ok) {
-            stats.tagsOk++
-            when (adkd) {
-                Adkd.INAV_CED -> stats.tagsOkAdkd0++
-                Adkd.INAV_TIMING -> stats.tagsOkAdkd4++
-                Adkd.SLOW_MAC -> stats.tagsOkAdkd12++
-                else -> {}
+        if (nav != null && nav.maxAge + 1 <= cop) {
+            val ok = key.verifyTag(
+                mack.data, tagOffset, tagLength, gstTag, tagPrnd, prna, ctr, nmaStatus, nav.bits,
+                navBits
+            )
+            val sat = satellites.getOrPut(prnd) { SatTracking() }
+            if (ok) {
+                stats.tagsOk++
+                when (adkd) {
+                    Adkd.INAV_CED -> stats.tagsOkAdkd0++
+                    Adkd.INAV_TIMING -> stats.tagsOkAdkd4++
+                    Adkd.SLOW_MAC -> stats.tagsOkAdkd12++
+                    else -> {}
+                }
+                sat.tagsOk++
+                // Only an operational or test NMA status lets the tag count towards authentication
+                if (nmaStatus == NmaStatus.OPERATIONAL || nmaStatus == NmaStatus.TEST) {
+                    val rec = if (isTiming) sat.timing else sat.ced
+                    if (rec != null && rec.data.contentEquals(nav.bits)) {
+                        rec.bits += tagLength
+                        rec.by += prna
+                        if (gstTag > rec.lastGst) rec.lastGst = gstTag
+                        rec.fromLive = true
+                    } else {
+                        val fresh = AuthRecord(nav.bits, tagLength, gstTag, fromLive = true)
+                            .also { it.by += prna }
+                        if (isTiming) sat.timing = fresh else sat.ced = fresh
+                    }
+                }
+            } else {
+                stats.tagsFailed++
+                sat.tagsFailed++
+                sat.lastFailureGst = gstTag
+                event(
+                    gstTag,
+                    OsnmaEvent.Type.ERROR,
+                    "Tag for E%02d (%s) sent by E%02d failed verification"
+                        .format(prnd, adkd.label(), prna)
+                )
             }
+            return
+        }
+        if (isTiming || !config.navDataCandidates) return
+        verifyStoredCandidateFor(
+            key, mack, tagOffset, tagLength, cop, adkd, prnd, tagPrnd, prna, ctr, gstTag, gstNav,
+            nmaStatus, hasLiveNav = nav != null
+        )
+    }
+
+    private fun isFixedBeforeKeyDisclosure(sessionStart: Gst, key: TeslaKey): Boolean {
+        val marginSeconds = when (timeSync) {
+            TimeSync.FULL -> 2L * TimeSync.FULL_MAX_OFFSET_SECONDS
+            TimeSync.SLOW_MAC_ONLY -> 2L * TimeSync.SLOW_MAC_MAX_OFFSET_SECONDS
+            TimeSync.NONE -> return false
+        }
+        val keyDisclosure = key.gstSubframe.addSeconds(2L * key.chain.keyFirstPage + 1)
+        return sessionStart.totalSeconds < keyDisclosure.totalSeconds - marginSeconds
+    }
+
+    private fun verifyStoredCandidateFor(
+        key: TeslaKey,
+        mack: Mack,
+        tagOffset: Int,
+        tagLength: Int,
+        cop: Int,
+        adkd: Adkd,
+        prnd: Int,
+        tagPrnd: Int?,
+        prna: Int,
+        ctr: Int,
+        gstTag: Gst,
+        gstNav: Gst,
+        nmaStatus: NmaStatus,
+        hasLiveNav: Boolean
+    ) {
+        if (adkd != Adkd.INAV_CED && adkd != Adkd.SLOW_MAC) return
+        val sessionStart = sessionStartGst ?: return
+        if (!isFixedBeforeKeyDisclosure(sessionStart, key)) return
+        val stored = navData.storedCandidate(prnd) ?: return
+        if (hasLiveNav && !NavDataStore.copCovers(gstTag, cop, stored.lastSubframe)) return
+        val ageSeconds = gstNav.totalSeconds - stored.lastSubframe.totalSeconds
+        if (ageSeconds !in 0..NavDataStore.MAX_STORED_AGE_SECONDS) return
+        if (navData.wasCandidateRejected(prnd, stored.bits, gstTag)) return
+
+        val ok = key.verifyTag(
+            mack.data, tagOffset, tagLength, gstTag, tagPrnd, prna, ctr, nmaStatus, stored.bits,
+            NavDataStore.CED_BITS
+        )
+        if (ok) {
+            optStats.storedNavCandidatesOk++
+            stats.tagsOk++
+            if (adkd == Adkd.INAV_CED) {
+                stats.tagsOkAdkd0++
+            } else {
+                stats.tagsOkAdkd12++
+            }
+            val sat = satellites.getOrPut(prnd) { SatTracking() }
             sat.tagsOk++
-            // Only an operational or test NMA status lets the tag count towards authentication
             if (nmaStatus == NmaStatus.OPERATIONAL || nmaStatus == NmaStatus.TEST) {
-                val rec = if (isTiming) sat.timing else sat.ced
-                if (rec != null && rec.data.contentEquals(nav.bits)) {
+                val rec = sat.ced
+                if (rec != null && rec.data.contentEquals(stored.bits)) {
                     rec.bits += tagLength
                     rec.by += prna
                     if (gstTag > rec.lastGst) rec.lastGst = gstTag
+                    rec.fromStored = true
                 } else {
-                    val fresh = AuthRecord(nav.bits, tagLength, gstTag).also { it.by += prna }
-                    if (isTiming) sat.timing = fresh else sat.ced = fresh
+                    sat.ced = AuthRecord(
+                        stored.bits.copyOf(), tagLength, gstTag, fromStored = true
+                    ).also { it.by += prna }
                 }
+                navData.markStoredVerified(prnd, stored, gstNav)
             }
         } else {
-            stats.tagsFailed++
-            sat.tagsFailed++
-            sat.lastFailureGst = gstTag
-            event(
-                gstTag,
-                OsnmaEvent.Type.ERROR,
-                "Tag for E%02d (%s) sent by E%02d failed verification"
-                    .format(prnd, adkd.label(), prna)
-            )
+            optStats.storedNavCandidatesRejected++
+            navData.rejectStoredCandidate(prnd, stored, gstTag)
         }
     }
 
@@ -1399,19 +1508,39 @@ class OsnmaEngine internal constructor(
     internal val optimizationStatistics: OsnmaOptimizationStats
         get() = optStats.copy()
 
+    internal fun cedAuthenticatedFromStored(svn: Int): Boolean =
+        satellites[svn]?.ced?.fromStored == true
+
+    internal fun cedAuthenticatedFromLive(svn: Int): Boolean =
+        satellites[svn]?.ced?.fromLive == true
+
     fun status(): OsnmaStatus {
         val now = latestGst
         val current = currentKey()
         val sats = satellites.entries.sortedBy { it.key }.map { (svn, s) ->
             val latestCed = now?.let { navData.cedAndStatus(svn, it.subframe()) }
+            val storedCed = if (config.navDataCandidates) navData.storedCandidate(svn) else null
+            val storedWithinAge = storedCed != null && now != null &&
+                now.subframe().totalSeconds - maxOf(
+                    storedCed.lastSubframe,
+                    storedCed.lastVerifiedNavGst ?: storedCed.lastSubframe
+                ).totalSeconds in 0..NavDataStore.MAX_STORED_AGE_SECONDS
+            val ced = s.ced
+            val cedCurrent = when {
+                ced == null || s.lastPageGst == null -> false
+                latestCed != null -> ced.data.contentEquals(latestCed.bits)
+                else -> storedCed != null &&
+                    storedWithinAge &&
+                    ced.data.contentEquals(storedCed.bits) &&
+                    !navData.contradictsLiveCedWords(svn, ced.data)
+            }
             SatelliteAuthStatus(
                 svn = svn,
                 transmitsOsnma = s.transmitsOsnma && s.lastOsnmaGst.recent(now, 120),
-                cedAuthBits = s.ced?.bits ?: 0,
-                cedAuthGst = s.ced?.lastGst,
-                cedCurrent = s.ced != null && latestCed != null &&
-                    s.ced!!.data.contentEquals(latestCed.bits),
-                cedAuthenticatedBy = s.ced?.by?.toList().orEmpty(),
+                cedAuthBits = ced?.bits ?: 0,
+                cedAuthGst = ced?.lastGst,
+                cedCurrent = cedCurrent,
+                cedAuthenticatedBy = ced?.by?.toList().orEmpty(),
                 timingAuthBits = s.timing?.bits ?: 0,
                 timingAuthGst = s.timing?.lastGst,
                 tagsOk = s.tagsOk,
@@ -1536,7 +1665,9 @@ internal data class OsnmaOptimizationStats(
     var teslaKeysSearched: Int = 0,
     var dsmHeadersInferred: Int = 0,
     var krootVerifiedWithoutPadding: Int = 0,
-    var dsmBytesEvicted: Int = 0
+    var dsmBytesEvicted: Int = 0,
+    var storedNavCandidatesOk: Int = 0,
+    var storedNavCandidatesRejected: Int = 0
 )
 
 /**

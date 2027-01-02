@@ -178,7 +178,7 @@ OSNMA needs the Galileo ECDSA public key to verify the TESLA root key. Nothing h
      (`…PKID_2…`).
 
 **Forget OSNMA keys** deletes the stored public keys, any imported Merkle tree, the saved TESLA
-key and the saved parts of the TESLA root key. The built-in key stays.
+key, the saved parts of the TESLA root key and the saved navigation data. The built-in key stays.
 **Authenticate Galileo navigation data** turns the feature off.
 
 ### Time check
@@ -305,6 +305,17 @@ OSNMA messages page by page instead of waiting for complete 30 s subframes:
   fallback limit on the stored snapshot. They can't do harm: a message is only used once its
   signature or Merkle tree path checks out, and if the check fails, the saved parts are dropped
   and the message is collected again from the signal.
+- **Navigation data kept between sessions.** Complete Galileo ephemeris, clock and health blocks
+  (word types 1 to 5 with matching `IODnav`) are saved every minute and when tracking stops, and
+  offered as untrusted OSNMA candidates on the next session. That lets tags from the first
+  subframe (ADKD 0 and Slow MAC ADKD 12) authenticate satellites sooner instead of waiting for
+  all five words to arrive again, while keeping standard 30 s time sync. Saved entries expire
+  after 4 hours in both wall-clock and Galileo time, are verified strictly against OSNMA MAC
+  tags whose TESLA key is disclosed after the session started (fixed before key disclosure) with
+  at most one candidate trial per tag, and any mismatch silently evicts the stale block without
+  counting a failed tag or flagging spoofing. A satellite is only shown as authenticated once
+  live pages arrive from it in the current session and none contradict the stored block. Saved
+  navigation data is cleared by **Forget OSNMA keys** and by an OSNMA Alert Message.
 
 On the GSC test data with pages dropped at random, authentication still works when most pages
 are missing (24 satellites at 30 % loss, 17 satellites at 70 % loss), where complete subframes

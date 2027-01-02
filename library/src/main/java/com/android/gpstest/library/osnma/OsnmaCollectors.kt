@@ -655,6 +655,15 @@ internal class DsmAssembler {
 /** Navigation data authenticated by one of the ADKDs, assembled for a given subframe */
 internal class NavData(val bits: ByteArray, val lengthBits: Int, val maxAge: Int)
 
+/** Complete, IOD-consistent 549-bit CED and status block (word types 1 to 5) for one satellite */
+internal class StoredCed(
+    val svn: Int,
+    val lastSubframe: Gst,
+    val iod: Int,
+    val bits: ByteArray,
+    var lastVerifiedNavGst: Gst? = null
+)
+
 /**
  * Stores the I/NAV words received from each satellite, by subframe, so that the navigation data
  * authenticated by a tag (data as of the subframe before the tag) can be rebuilt later.
@@ -663,8 +672,26 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
 
     private class Entry(val subframe: Gst, val word: ByteArray)
 
+    private class RejectedCandidate(var latestTagGst: Gst, var stale: Boolean)
+
+    private class ByteArrayKey(val bytes: ByteArray) {
+        override fun equals(other: Any?): Boolean =
+            other is ByteArrayKey && bytes.contentEquals(other.bytes)
+
+        override fun hashCode(): Int = bytes.contentHashCode()
+    }
+
     // svn -> word type -> receptions, oldest first
     private val words = HashMap<Int, HashMap<Int, ArrayDeque<Entry>>>()
+
+    // Latest complete IOD-consistent live CED block per svn
+    private val liveCompleteCed = HashMap<Int, StoredCed>()
+
+    // Imported stored CED candidates still active in this session
+    private val storedCandidates = HashMap<Int, StoredCed>()
+
+    // Rejected candidate payloads per svn, bounded to MAX_REJECTED_CANDIDATES
+    private val rejectedCandidates = HashMap<Int, HashMap<ByteArrayKey, RejectedCandidate>>()
 
     fun feed(svn: Int, gstSubframe: Gst, word: ByteArray) {
         val type = Bits.readInt(word, 0, 6)
@@ -677,6 +704,46 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
         list.addLast(Entry(gstSubframe, word.copyOf()))
         val oldest = gstSubframe.addSubframes(-depthSubframes)
         while (list.isNotEmpty() && list.first().subframe < oldest) list.removeFirst()
+
+        if (type in 1..5) {
+            val stored = storedCandidates[svn]
+            if (stored != null) {
+                val part = CED_PARTS[type - 1]
+                if (!Bits.equal(word, part.from, stored.bits, part.to, part.length)) {
+                    storedCandidates.remove(svn)
+                }
+            }
+            captureLiveCompleteCed(svn)
+        }
+    }
+
+    private fun captureLiveCompleteCed(svn: Int) {
+        val byType = words[svn] ?: return
+        val e1 = byType[1]?.lastOrNull() ?: return
+        val e2 = byType[2]?.lastOrNull() ?: return
+        val e3 = byType[3]?.lastOrNull() ?: return
+        val e4 = byType[4]?.lastOrNull() ?: return
+        val e5 = byType[5]?.lastOrNull() ?: return
+        val iod = Bits.readInt(e1.word, 6, 10)
+        if (Bits.readInt(e2.word, 6, 10) != iod ||
+            Bits.readInt(e3.word, 6, 10) != iod ||
+            Bits.readInt(e4.word, 6, 10) != iod
+        ) {
+            return
+        }
+        val entries = arrayOf(e1, e2, e3, e4, e5)
+        var lastSf = e1.subframe
+        val out = ByteArray(CED_BYTES)
+        for (i in CED_PARTS.indices) {
+            val part = CED_PARTS[i]
+            val entry = entries[i]
+            Bits.copy(entry.word, part.from, out, part.to, part.length)
+            if (entry.subframe > lastSf) lastSf = entry.subframe
+        }
+        val existing = liveCompleteCed[svn]
+        if (existing == null || lastSf >= existing.lastSubframe) {
+            liveCompleteCed[svn] = StoredCed(svn, lastSf, iod, out)
+        }
     }
 
     private fun latest(svn: Int, type: Int, subframe: Gst): Entry? =
@@ -708,11 +775,152 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
     fun timing(svn: Int, subframe: Gst): NavData? =
         assemble(svn, subframe, TIMING_PARTS, TIMING_BITS)
 
-    fun clear() = words.clear()
+    /**
+     * Complete IOD-consistent CED blocks collected so far (or still-valid candidates restored from
+     * an earlier session) in compact text form for persistence across sessions.
+     */
+    fun exportNavData(latestSubframe: Gst?): String {
+        val entries = ArrayList<String>()
+        for (svn in 1..36) {
+            val live = liveCompleteCed[svn]
+            val fromLive = live != null
+            val cand = live ?: storedCandidates[svn] ?: continue
+            val exportSf = if (fromLive) {
+                cand.lastSubframe
+            } else {
+                maxOf(cand.lastSubframe, cand.lastVerifiedNavGst ?: cand.lastSubframe)
+            }
+            if (latestSubframe != null) {
+                val age = latestSubframe.totalSeconds - exportSf.totalSeconds
+                if (age !in 0..MAX_STORED_AGE_SECONDS) continue
+            }
+            entries.add("$svn@${exportSf.wn}.${exportSf.tow}:${cand.iod}:${Bits.toHex(cand.bits)}")
+        }
+        return entries.joinToString(";")
+    }
+
+    /** Restores CED candidates saved with [exportNavData]; any malformed input is discarded */
+    fun importStoredNavData(text: String) {
+        if (text.isBlank()) return
+        val parsed = HashMap<Int, StoredCed>()
+        try {
+            for (part in text.split(';')) {
+                if (part.isBlank()) continue
+                val fields = part.split(':')
+                require(fields.size == 3)
+                val header = fields[0]
+                require(header.count { it == '@' } == 1)
+                val svn = header.substringBefore('@').toInt()
+                require(svn in 1..36)
+                val gstParts = header.substringAfter('@').split('.')
+                require(gstParts.size == 2)
+                val wn = gstParts[0].toInt()
+                val tow = gstParts[1].toInt()
+                require(wn >= 0 && tow in 0 until Gst.SECS_IN_WEEK && tow % 30 == 0)
+                val iod = fields[1].toInt()
+                require(iod in 0..1023)
+                val hex = fields[2]
+                require(hex.length == CED_BYTES * 2)
+                require(hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' })
+                val bits = Bits.fromHex(hex)
+                require(bits.size == CED_BYTES)
+                require((bits[CED_BYTES - 1].toInt() and 0x07) == 0)
+                for (offset in CED_IOD_BIT_OFFSETS) {
+                    require(Bits.readInt(bits, offset, 10) == iod)
+                }
+                parsed[svn] = StoredCed(svn, Gst(wn, tow), iod, bits)
+            }
+        } catch (_: Exception) {
+            storedCandidates.clear()
+            return
+        }
+        storedCandidates.clear()
+        storedCandidates.putAll(parsed)
+    }
+
+    /** Removes imported candidates older than [MAX_STORED_AGE_SECONDS] or ahead of session start */
+    fun pruneStoredAtSessionStart(sessionStartSubframe: Gst) {
+        val it = storedCandidates.values.iterator()
+        while (it.hasNext()) {
+            val entry = it.next()
+            val age = sessionStartSubframe.totalSeconds - entry.lastSubframe.totalSeconds
+            if (age !in 0..MAX_STORED_AGE_SECONDS) {
+                it.remove()
+            }
+        }
+    }
+
+    fun storedCandidate(svn: Int): StoredCed? = storedCandidates[svn]
+
+    fun markStoredVerified(svn: Int, candidate: StoredCed, gstNav: Gst) {
+        if (storedCandidates[svn] === candidate) {
+            val prev = candidate.lastVerifiedNavGst
+            candidate.lastVerifiedNavGst = if (prev == null || gstNav > prev) gstNav else prev
+        }
+    }
+
+    fun wasCandidateRejected(svn: Int, bits: ByteArray, gstTag: Gst): Boolean {
+        val entry = rejectedCandidates[svn]?.get(ByteArrayKey(bits)) ?: return false
+        return entry.stale || gstTag <= entry.latestTagGst
+    }
+
+    fun rejectStoredCandidate(svn: Int, candidate: StoredCed, gstTag: Gst) {
+        val stale = candidate.lastSubframe < gstTag
+        if (stale && storedCandidates[svn] === candidate) {
+            storedCandidates.remove(svn)
+        }
+        val byPayload = rejectedCandidates.getOrPut(svn) { HashMap() }
+        val key = ByteArrayKey(candidate.bits.copyOf())
+        val prev = byPayload[key]
+        if (prev != null) {
+            if (gstTag > prev.latestTagGst) prev.latestTagGst = gstTag
+            if (stale) prev.stale = true
+        } else {
+            if (byPayload.size >= MAX_REJECTED_CANDIDATES) {
+                var oldestKey: ByteArrayKey? = null
+                var oldestGst: Gst? = null
+                for ((k, v) in byPayload) {
+                    if (oldestGst == null || v.latestTagGst < oldestGst) {
+                        oldestGst = v.latestTagGst
+                        oldestKey = k
+                    }
+                }
+                if (oldestKey != null) byPayload.remove(oldestKey)
+            }
+            byPayload[key] = RejectedCandidate(gstTag, stale)
+        }
+    }
+
+    /** True if any live word type 1..5 received for [svn] contradicts [cedBits] */
+    fun contradictsLiveCedWords(svn: Int, cedBits: ByteArray): Boolean {
+        val byType = words[svn] ?: return false
+        for (part in CED_PARTS) {
+            val latestWord = byType[part.type]?.lastOrNull() ?: continue
+            if (!Bits.equal(latestWord.word, part.from, cedBits, part.to, part.length)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fun clearStored() {
+        storedCandidates.clear()
+        rejectedCandidates.clear()
+        liveCompleteCed.clear()
+    }
+
+    fun clear() {
+        words.clear()
+        clearStored()
+    }
 
     companion object {
         const val CED_BITS = 549
+        const val CED_BYTES = (CED_BITS + 7) / 8
         const val TIMING_BITS = 141
+        const val MAX_STORED_AGE_SECONDS = 4 * 3600L
+        private const val MAX_REJECTED_CANDIDATES = 16
+        private val CED_IOD_BIT_OFFSETS = intArrayOf(0, 120, 240, 362)
         private val STORED_TYPES = setOf(1, 2, 3, 4, 5, 6, 10)
         private val CED_PARTS = listOf(
             Part(1, 6, 0, 120),
@@ -725,5 +933,10 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
             Part(6, 6, 0, 99),
             Part(10, 86, 99, 42)
         )
+
+        fun copCovers(gstTag: Gst, cop: Int, sentSubframe: Gst): Boolean =
+            cop > 0 &&
+                sentSubframe.totalSeconds >= gstTag.totalSeconds - 30L * cop &&
+                sentSubframe.totalSeconds < gstTag.totalSeconds
     }
 }

@@ -251,6 +251,8 @@ class OsnmaRepository @Inject constructor(
     private var lastKeySaveMillis = 0L
     private var lastDsmSaveMillis = 0L
     private var lastSavedDsm: String? = null
+    private var lastNavDataSaveMillis = 0L
+    private var lastSavedNavData: String? = null
     private var lastVerifiedKroot: String? = null
     private var pagesWithoutTime = 0L
     private var pagesWrongSize = 0L
@@ -315,6 +317,13 @@ class OsnmaRepository @Inject constructor(
             context.getString(R.string.pref_key_osnma_merkle_root) -> executor.execute {
                 applyStoredKeys()
                 publish(force = true)
+            }
+            context.getString(R.string.pref_key_osnma_nav_data) -> executor.execute {
+                val navDataKey = context.getString(R.string.pref_key_osnma_nav_data)
+                if (!prefs.contains(navDataKey) && !lastSavedNavData.isNullOrEmpty()) {
+                    resetEngine(saveCurrentState = false)
+                    publish(force = true)
+                }
             }
         }
     }
@@ -512,6 +521,7 @@ class OsnmaRepository @Inject constructor(
                 timeCertain = timeTracker.lastTimeCertain
             )
             saveDsm(e, force = false)
+            saveNavData(e, force = false)
         } else {
             pagesWithoutTime++
         }
@@ -537,6 +547,31 @@ class OsnmaRepository @Inject constructor(
             OsnmaKeyStore.saveDsm(context, prefs, dsm)
         }
         lastSavedDsm = dsm
+    }
+
+    /**
+     * Keeps complete Galileo CED navigation data (word types 1 to 5) collected so far, so that
+     * the next session can authenticate satellites sooner with tags from the first subframe
+     */
+    private fun saveNavData(e: OsnmaEngine, force: Boolean) {
+        val now = SystemClock.elapsedRealtime()
+        if (!force && lastNavDataSaveMillis != 0L &&
+            now - lastNavDataSaveMillis < KEY_SAVE_INTERVAL_MILLIS
+        ) {
+            return
+        }
+        lastNavDataSaveMillis = now
+        if (OsnmaKeyStore.isRevoked(context, prefs)) return
+        val navData = e.exportNavData()
+        if (navData == lastSavedNavData) return
+        // Update before editing prefs so clearing an empty snapshot doesn't trigger the
+        // external-removal path in prefListener
+        lastSavedNavData = navData
+        if (navData.isEmpty()) {
+            OsnmaKeyStore.clearNavData(context, prefs)
+        } else {
+            OsnmaKeyStore.saveNavData(context, prefs, navData)
+        }
     }
 
     /**
@@ -611,12 +646,15 @@ class OsnmaRepository @Inject constructor(
         engineKeys = keys.map { it.fingerprint() }.toSet()
         val storedDsm = OsnmaKeyStore.dsm(context, prefs)
         lastSavedDsm = storedDsm ?: ""
+        val storedNavData = OsnmaKeyStore.navData(context, prefs)
+        lastSavedNavData = storedNavData ?: ""
         return OsnmaEngine(
             merkleRoot = OsnmaKeyStore.merkleRoot(context, prefs),
             initialKeys = keys,
             listener = listener,
             storedKey = OsnmaKeyStore.teslaKey(context, prefs),
             storedDsm = storedDsm,
+            storedNavData = storedNavData,
             builtInKroots = GalileoKeys.builtInKroots(),
             timeSync = TimeSync.forOffset(clockOffsetSeconds)
         )
@@ -633,7 +671,7 @@ class OsnmaRepository @Inject constructor(
         if (root == null || !fingerprints.containsAll(engineKeys)) {
             // Keys were removed or revoked: start over without them. Pages keep coming, so the
             // engine is recreated with the current material on the next one.
-            resetEngine(saveCurrentDsm = false)
+            resetEngine(saveCurrentState = false)
         } else {
             e.setMerkleRoot(root)
             keys.forEach { e.addPublicKey(it) }
@@ -644,11 +682,18 @@ class OsnmaRepository @Inject constructor(
     /** Estimates when the first satellite will be authenticated, from the published status */
     private val estimator = OsnmaEstimator()
 
-    private fun resetEngine(saveCurrentDsm: Boolean = true) {
-        if (saveCurrentDsm) engine?.let { saveDsm(it, force = true) }
+    private fun resetEngine(saveCurrentState: Boolean = true) {
+        if (saveCurrentState) {
+            engine?.let {
+                saveDsm(it, force = true)
+                saveNavData(it, force = true)
+            }
+        }
         engine = null
         lastSavedDsm = null
         lastDsmSaveMillis = 0L
+        lastSavedNavData = null
+        lastNavDataSaveMillis = 0L
         estimator.reset()
         timeTracker.reset()
         assembler.reset()

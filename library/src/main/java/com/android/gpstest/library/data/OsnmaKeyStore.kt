@@ -32,6 +32,27 @@ import com.android.gpstest.library.osnma.StoredTeslaKey
  */
 object OsnmaKeyStore {
 
+    /** Preference keys used by [OsnmaKeyStore], passed directly in pure-JVM unit tests */
+    internal data class PrefKeys(
+        val merkleRoot: String,
+        val revokedMerkleRoot: String,
+        val publicKeys: String,
+        val teslaKey: String,
+        val dsm: String,
+        val navData: String
+    ) {
+        companion object {
+            fun from(context: Context): PrefKeys = PrefKeys(
+                merkleRoot = context.getString(R.string.pref_key_osnma_merkle_root),
+                revokedMerkleRoot = context.getString(R.string.pref_key_osnma_revoked_merkle_root),
+                publicKeys = context.getString(R.string.pref_key_osnma_public_keys),
+                teslaKey = context.getString(R.string.pref_key_osnma_tesla_key),
+                dsm = context.getString(R.string.pref_key_osnma_dsm),
+                navData = context.getString(R.string.pref_key_osnma_nav_data)
+            )
+        }
+    }
+
     /**
      * Root of the Galileo OSNMA Merkle tree, which authenticates the ECDSA public keys built into
      * the app or broadcast in the signal (DSM-PKR, every 6 hours)
@@ -134,14 +155,17 @@ object OsnmaKeyStore {
      * and stays null. Removing it would make [merkleRoot] fall back to the built-in root and
      * trust the built-in keys again.
      */
-    fun revokeAll(context: Context, prefs: SharedPreferences) {
-        val current = prefs.getString(context.getString(R.string.pref_key_osnma_merkle_root), null)
-            ?: GALILEO_MERKLE_ROOT
+    fun revokeAll(context: Context, prefs: SharedPreferences) =
+        revokeAll(prefs, PrefKeys.from(context))
+
+    internal fun revokeAll(prefs: SharedPreferences, keys: PrefKeys) {
+        val current = prefs.getString(keys.merkleRoot, null) ?: GALILEO_MERKLE_ROOT
         prefs.edit()
-            .putString(context.getString(R.string.pref_key_osnma_revoked_merkle_root), current)
-            .remove(context.getString(R.string.pref_key_osnma_public_keys))
-            .remove(context.getString(R.string.pref_key_osnma_tesla_key))
-            .remove(context.getString(R.string.pref_key_osnma_dsm))
+            .putString(keys.revokedMerkleRoot, current)
+            .remove(keys.publicKeys)
+            .remove(keys.teslaKey)
+            .remove(keys.dsm)
+            .remove(keys.navData)
             .apply()
     }
 
@@ -199,13 +223,81 @@ object OsnmaKeyStore {
     /** The TESLA root key is renewed rarely, but old pieces are of little use after a few days */
     private const val MAX_DSM_AGE_MILLIS = 3 * 24 * 3600 * 1000L
 
-    /** Forgets all stored keys and the imported Merkle tree root */
-    fun clear(context: Context, prefs: SharedPreferences) {
+    /**
+     * Complete Galileo CED navigation data (word types 1 to 5) collected in an earlier session,
+     * or null if none was saved in the last [MAX_NAV_DATA_AGE_MILLIS]. Saved blocks are treated
+     * as untrusted candidates and only accepted after an OSNMA MAC tag verifies them.
+     */
+    fun navData(
+        context: Context,
+        prefs: SharedPreferences,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ): String? =
+        navData(prefs, context.getString(R.string.pref_key_osnma_nav_data), nowUtcMillis)
+
+    internal fun navData(
+        prefs: SharedPreferences,
+        prefKey: String,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ): String? {
+        val saved = prefs.getString(prefKey, null) ?: return null
+        val sep = saved.indexOf('|')
+        if (sep <= 0) return null
+        val savedAt = saved.substring(0, sep).toLongOrNull() ?: return null
+        if (nowUtcMillis < savedAt) return null
+        val age = nowUtcMillis - savedAt
+        if (age !in 0..MAX_NAV_DATA_AGE_MILLIS) return null
+        return saved.substring(sep + 1).takeIf { it.isNotEmpty() }
+    }
+
+    fun saveNavData(
+        context: Context,
+        prefs: SharedPreferences,
+        data: String,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ) = saveNavData(
+        prefs,
+        context.getString(R.string.pref_key_osnma_nav_data),
+        data,
+        nowUtcMillis
+    )
+
+    internal fun saveNavData(
+        prefs: SharedPreferences,
+        prefKey: String,
+        data: String,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ) {
+        if (data.isEmpty()) {
+            clearNavData(prefs, prefKey)
+            return
+        }
         prefs.edit()
-            .remove(context.getString(R.string.pref_key_osnma_public_keys))
-            .remove(context.getString(R.string.pref_key_osnma_merkle_root))
-            .remove(context.getString(R.string.pref_key_osnma_tesla_key))
-            .remove(context.getString(R.string.pref_key_osnma_dsm))
+            .putString(prefKey, "$nowUtcMillis|$data")
+            .apply()
+    }
+
+    fun clearNavData(context: Context, prefs: SharedPreferences) =
+        clearNavData(prefs, context.getString(R.string.pref_key_osnma_nav_data))
+
+    internal fun clearNavData(prefs: SharedPreferences, prefKey: String) {
+        prefs.edit().remove(prefKey).apply()
+    }
+
+    /** Saved Galileo ephemeris, clock and health blocks expire after 4 hours */
+    internal const val MAX_NAV_DATA_AGE_MILLIS = 4 * 3600 * 1000L
+
+    /** Forgets all stored keys, the imported Merkle tree root, DSM parts and navigation data */
+    fun clear(context: Context, prefs: SharedPreferences) =
+        clear(prefs, PrefKeys.from(context))
+
+    internal fun clear(prefs: SharedPreferences, keys: PrefKeys) {
+        prefs.edit()
+            .remove(keys.publicKeys)
+            .remove(keys.merkleRoot)
+            .remove(keys.teslaKey)
+            .remove(keys.dsm)
+            .remove(keys.navData)
             .apply()
     }
 
