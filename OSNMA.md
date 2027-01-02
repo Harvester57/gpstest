@@ -279,6 +279,15 @@ OSNMA messages page by page instead of waiting for complete 30 s subframes:
   verified whenever page 1 and the flexible Tag-Info pages arrive even if page 0 is missing;
   without it, flexible tags are skipped. Fixed tags are checked against the MAC look-up table as
   usual.
+- **IOD-consistent orbit data assembly and forward linking.** Ephemeris and clock words (word
+  types 1–4) are grouped by their 10-bit issue of data (`IODnav`), and ionospheric/health data
+  (word type 5) is linked by subframe even if it arrives before word types 1–4, so an ephemeris
+  update mid-reception cannot mix words from two versions and trigger false tag failures. When a
+  completing word of the same IOD-grouped block arrives in the next subframe before both the TESLA
+  synchronization deadline (`key_start - 30 s`, or `key_start - 330 s` for slow MAC) and the last
+  received Tag-Info field, it is linked forward per the OSNMA Receiver Guidelines. In nominal E1-B,
+  word types 2 and 4 arrive at slots 0–1 before that deadline (authenticating a mid-subframe start
+  30 s sooner), while word type 5 at slot 12 arrives past it.
 - **Warm start.** The last verified TESLA key is saved. On the next start, new keys are verified
   by hashing back to it, so authentication can start within about a minute, without waiting for
   the root key. This works for up to a year after the saved key, as long as the same chain is in

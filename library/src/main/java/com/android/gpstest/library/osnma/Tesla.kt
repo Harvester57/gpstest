@@ -52,6 +52,12 @@ data class TeslaChain(
     internal val keyLastPage: Int get() = (keyOffsetBits + keySizeBits - 1) / 32
 
     /**
+     * Offset in seconds from subframe start to the start of the first page carrying the TESLA
+     * key (E1-B I/NAV page p starts at odd TOW subframe + 1 + 2 * p).
+     */
+    internal val keyStartOffsetSeconds: Int get() = 1 + 2 * keyFirstPage
+
+    /**
      * Checks the ADKD and PRND of Tag-Info [numTag] against the MAC look-up table (ICD Annex C).
      */
     internal fun adkdValid(numTag: Int, tag: TagAndInfo, prna: Int, gstTag: Gst): Boolean {

@@ -86,12 +86,35 @@ class OsnmaProgressViewTest {
     }
 
     /**
-     * Pixel 10 Pro XL: every authenticated satellite says whose tags authenticated it. E32 sends
-     * no OSNMA data the phone delivered and is only authenticated by E03's tags.
+     * Pixel 10 Pro XL: every authenticated satellite says whose tags authenticated it. Forward IOD
+     * linking unlocks E32's own Tag 0 and IOD-grouped COP freshness unlocks E30's cross-auth tags
+     * alongside E03's tags.
      */
     @Test
     fun authenticatedBy() {
         val r = NavLogReplay.replay("/osnma/pixel10proxl_gal_inav.txt")
+        val authenticated = r.engine.status().authenticatedSatellites
+        assertTrue(authenticated.isNotEmpty())
+        authenticated.forEach {
+            assertTrue("E${it.svn} has no sender", it.cedAuthenticatedBy.isNotEmpty())
+            assertEquals(it.cedAuthenticatedBy.sorted(), it.cedAuthenticatedBy)
+        }
+        assertEquals(
+            mapOf(
+                3 to listOf(3), 25 to listOf(25), 30 to listOf(30), 32 to listOf(3, 30, 32),
+                36 to listOf(36)
+            ),
+            authenticated.associate { it.svn to it.cedAuthenticatedBy.toList() }
+        )
+    }
+
+    /** Preserves pre-optimization cross-auth-only senders for E32 under [OsnmaConfig.BASELINE] */
+    @Test
+    fun authenticatedBy_baseline() {
+        val r = NavLogReplay.replay(
+            "/osnma/pixel10proxl_gal_inav.txt",
+            config = OsnmaConfig.BASELINE
+        )
         val authenticated = r.engine.status().authenticatedSatellites
         assertTrue(authenticated.isNotEmpty())
         authenticated.forEach {

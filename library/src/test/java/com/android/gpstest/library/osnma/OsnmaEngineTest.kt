@@ -94,6 +94,8 @@ class OsnmaEngineTest {
         assertEquals(0, opt.dsmHeadersInferred)
         assertEquals(0, opt.krootVerifiedWithoutPadding)
         assertEquals(0, opt.dsmBytesEvicted)
+        assertEquals(0, opt.iodForwardLinkedTags)
+        assertEquals(0, opt.wt5DeferredLinks)
     }
 
     @Test

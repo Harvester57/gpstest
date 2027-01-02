@@ -653,30 +653,972 @@ internal class DsmAssembler {
 }
 
 /** Navigation data authenticated by one of the ADKDs, assembled for a given subframe */
-internal class NavData(val bits: ByteArray, val lengthBits: Int, val maxAge: Int)
+internal class NavData(
+    val bits: ByteArray,
+    val lengthBits: Int,
+    val maxAge: Int,
+    val forwardLinked: Boolean = false
+)
 
 /**
- * Stores the I/NAV words received from each satellite, by subframe, so that the navigation data
- * authenticated by a tag (data as of the subframe before the tag) can be rebuilt later.
+ * Stores the I/NAV words received from each satellite so that the navigation data authenticated
+ * by a tag (data as of the subframe before the tag) can be rebuilt later.
+ *
+ * When [iodGrouping] is enabled (default), CED words (word types 1 to 4) are grouped by their
+ * 10-bit IODnav, word type 5 is linked by subframe (using only its 67-bit authenticated slice and
+ * supporting order-independent same-subframe arrival), and forward linking operates on the
+ * IOD-grouped block once the same IODnav was observed at or before the authenticated subframe:
+ * any completing CED word arriving in the tag's subframe before the Receiver Guidelines
+ * synchronization deadline may complete the block (in nominal E1-B scheduling this forward-links
+ * WT 2/4 at slots 0-1 since WT 5 at slot 12 ends at +27 s, while also allowing an earlier-slot
+ * WT 5 if received before the deadline). When [iodGrouping] is false ([OsnmaConfig.BASELINE]),
+ * legacy ungrouped per-word-type storage is used.
  */
-internal class NavDataStore(private val depthSubframes: Int = 30) {
+internal class NavDataStore(
+    private val depthSubframes: Int = 30,
+    private val iodGrouping: Boolean = true
+) {
 
-    private class Entry(val subframe: Gst, val word: ByteArray)
+    private class Entry(val subframe: Gst, val word: ByteArray, val direct: Boolean = true)
 
-    // svn -> word type -> receptions, oldest first
+    private class KeptWt5(
+        val subframe: Gst,
+        val gst: Gst,
+        val slice: ByteArray,
+        val direct: Boolean
+    )
+
+    private sealed class Wt5Undo(val wasDeferred: Boolean) {
+        class InitialAttach(
+            val block: CedBlock,
+            val prevLastUpdatedGst: Gst,
+            val addedGst: Gst?,
+            wasDeferred: Boolean
+        ) : Wt5Undo(wasDeferred)
+
+        class SameSliceRefresh(
+            val block: CedBlock,
+            val prevDirect: Boolean,
+            val addedSubframe: Boolean,
+            val prevLastUpdatedGst: Gst,
+            val addedGst: Gst?,
+            wasDeferred: Boolean
+        ) : Wt5Undo(wasDeferred)
+
+        class Fork(
+            val parent: CedBlock,
+            val forked: CedBlock,
+            val removedSubframes: Array<List<Gst>>,
+            val prevParentLastUpdatedSubframe: Gst,
+            val prevParentLastUpdatedGst: Gst,
+            wasDeferred: Boolean
+        ) : Wt5Undo(wasDeferred)
+    }
+
+    private class CedBlock(
+        val iod: Int,
+        var firstSubframe: Gst,
+        var lastUpdatedSubframe: Gst,
+        var lastUpdatedGst: Gst,
+        var forkedAtSubframe: Gst? = null
+    ) {
+        // Indices 1..5 hold authenticated slices per CED_PARTS
+        val slices = arrayOfNulls<ByteArray>(6)
+        val directFlags = BooleanArray(6)
+        // Sorted unique subframes where each word type was received in this block
+        val wordSubframes = Array(6) { ArrayDeque<Gst>() }
+        // Earliest page-end GST recorded for WT 5 per subframe in wordSubframes[5]
+        val wt5Gsts = HashMap<Gst, Gst>()
+        // Page GST when the current slices[t] value was fixed
+        val wordFixedGst = arrayOfNulls<Gst>(6)
+        var gstCompleted: Gst? = null
+
+        fun recordWt5Gst(subframe: Gst, gst: Gst) {
+            val prev = wt5Gsts[subframe]
+            wt5Gsts[subframe] = if (prev == null) gst else earlierByPageEnd(prev, gst)
+        }
+
+        val isComplete: Boolean
+            get() = slices[1] != null && slices[2] != null && slices[3] != null &&
+                slices[4] != null && slices[5] != null
+
+        fun recomputeGstCompleted() {
+            if (!isComplete) {
+                gstCompleted = null
+                return
+            }
+            var latest = wordFixedGst[1]!!
+            var latestEnd = effectivePageEnd(latest)
+            for (t in 2..5) {
+                val g = wordFixedGst[t]!!
+                val gEnd = effectivePageEnd(g)
+                if (gEnd > latestEnd || (gEnd == latestEnd && g > latest)) {
+                    latest = g
+                    latestEnd = gEnd
+                }
+            }
+            gstCompleted = latest
+        }
+
+        fun recordWordSubframe(type: Int, subframe: Gst) {
+            val deque = wordSubframes[type]
+            if (deque.isEmpty() || deque.last() < subframe) {
+                deque.addLast(subframe)
+                return
+            }
+            if (deque.last() == subframe) return
+            for (i in deque.indices) {
+                val existing = deque[i]
+                if (existing == subframe) return
+                if (existing > subframe) {
+                    deque.add(i, subframe)
+                    return
+                }
+            }
+        }
+
+        fun latestWordSubframeAtOrBefore(type: Int, subframe: Gst): Gst? =
+            wordSubframes[type].lastOrNull { it <= subframe }
+
+        fun latestIodSubframeAtOrBefore(subframe: Gst): Gst? {
+            var latest: Gst? = null
+            for (t in 1..4) {
+                val sf = latestWordSubframeAtOrBefore(t, subframe)
+                if (sf != null && (latest == null || sf > latest)) latest = sf
+            }
+            return latest
+        }
+
+        fun allWordsReceivedAtOrBefore(subframe: Gst): Boolean {
+            for (t in 1..5) {
+                val first = wordSubframes[t].firstOrNull() ?: return false
+                if (first > subframe) return false
+            }
+            return true
+        }
+
+        fun assembleBits(): ByteArray {
+            val out = ByteArray((CED_BITS + 7) / 8)
+            for (p in CED_PARTS) {
+                Bits.copy(slices[p.type]!!, 0, out, p.to, p.length)
+            }
+            return out
+        }
+    }
+
+    // Legacy (and ADKD 4 timing) store: svn -> word type -> receptions, oldest first
     private val words = HashMap<Int, HashMap<Int, ArrayDeque<Entry>>>()
 
-    fun feed(svn: Int, gstSubframe: Gst, word: ByteArray) {
+    // IOD-grouped CED store
+    private val cedBlocks = HashMap<Int, MutableList<CedBlock>>()
+    private val keptWt5 = HashMap<Int, KeptWt5>()
+    // svn -> subframe -> unique IODnav (0..1023) or AMBIGUOUS_IOD (-1)
+    private val subframeIods = HashMap<Int, HashMap<Gst, Int>>()
+    // svn -> subframe -> latest directly received WT 1..4 10-bit IODnav
+    private val directCedIods = HashMap<Int, HashMap<Gst, Int>>()
+    // svn -> word type (1..5) -> latest subframe ever accepted for that type
+    private val latestTypeSubframes = HashMap<Int, Array<Gst?>>()
+    // svn -> subframe -> LIFO undo log for WT 5 attachments/forks in that subframe
+    private val subframeWt5Undos = HashMap<Int, HashMap<Gst, MutableList<Wt5Undo>>>()
+    private val latestSubframeBySvn = HashMap<Int, Gst>()
+
+    /** Number of buffered WT 5 words linked by a later same-subframe WT 1..4 */
+    var wt5DeferredLinks: Int = 0
+        private set
+
+    /**
+     * Feeds an I/NAV [word] received from satellite [svn] at [gst] (exact page GST or subframe
+     * start). Pass [direct] = false for indirectly recovered words (e.g. Reed-Solomon CED), which
+     * cannot overwrite directly received words or older subframes.
+     *
+     * @return true if the word was stored or buffered, false if ignored or rejected
+     */
+    fun feed(svn: Int, gst: Gst, word: ByteArray, direct: Boolean = true): Boolean {
         val type = Bits.readInt(word, 0, 6)
-        if (type !in STORED_TYPES) return
+        if (type !in STORED_TYPES) return false
+        val subframe = gst.subframe()
+        if (!iodGrouping || type in TIMING_TYPES) {
+            return feedLegacyWord(svn, subframe, type, word, direct)
+        }
+        return if (type in 1..4) {
+            feedIodWord(svn, subframe, gst, type, word, direct)
+        } else {
+            feedWt5(svn, subframe, gst, word, direct)
+        }
+    }
+
+    /**
+     * Returns the 10-bit IODnav of the latest directly received CED word (WT 1..4) in [subframe],
+     * or null if no direct CED word has been stored for [svn] in [subframe].
+     */
+    fun directCedIod(svn: Int, subframe: Gst): Int? = directCedIods[svn]?.get(subframe)
+
+    private fun feedLegacyWord(
+        svn: Int,
+        subframe: Gst,
+        type: Int,
+        word: ByteArray,
+        direct: Boolean
+    ): Boolean {
+        if (!direct && type in 1..4 &&
+            directCedIods[svn]?.get(subframe)?.let { it != Bits.readInt(word, 6, 10) } == true
+        ) {
+            return false
+        }
         val list = words.getOrPut(svn) { HashMap() }.getOrPut(type) { ArrayDeque() }
         val last = list.lastOrNull()
-        if (last != null && last.subframe == gstSubframe) {
-            list.removeLast()
+        if (last != null) {
+            if (!direct && subframe < last.subframe) return false
+            if (last.subframe == subframe) {
+                if (!direct && last.direct) return false
+                list.removeLast()
+            }
         }
-        list.addLast(Entry(gstSubframe, word.copyOf()))
-        val oldest = gstSubframe.addSubframes(-depthSubframes)
+        list.addLast(Entry(subframe, word.copyOf(), direct))
+        if (direct && type in 1..4) {
+            directCedIods.getOrPut(svn) { HashMap() }[subframe] = Bits.readInt(word, 6, 10)
+        }
+        val oldest = subframe.subtractSubframesClamped(depthSubframes)
         while (list.isNotEmpty() && list.first().subframe < oldest) list.removeFirst()
+        if (type in 1..4) {
+            directCedIods[svn]?.keys?.removeAll { it < oldest }
+        }
+        return true
+    }
+
+    private fun feedIodWord(
+        svn: Int,
+        subframe: Gst,
+        gst: Gst,
+        type: Int,
+        word: ByteArray,
+        direct: Boolean
+    ): Boolean {
+        latestSubframeBySvn[svn]?.let {
+            if (subframe < it.subtractSubframesClamped(depthSubframes)) return false
+        }
+        val iod = Bits.readInt(word, 6, 10)
+        if (!direct) {
+            if (latestTypeSubframes[svn]?.get(type)?.let { subframe < it } == true) return false
+            if (directCedIods[svn]?.get(subframe)?.let { it != iod } == true) return false
+        }
+        val part = CED_PART_BY_TYPE[type]!!
+        val slice = Bits.slice(word, part.from, part.length)
+        val blocks = cedBlocks.getOrPut(svn) { ArrayList() }
+        val matched = findMatchingBlock(blocks, iod, subframe, gst, latestSubframeBySvn[svn])
+        if (matched != null && !direct) {
+            val lastTypeSf = matched.wordSubframes[type].lastOrNull()
+            if (lastTypeSf != null && subframe < lastTypeSf) return false
+            val existingSlice = matched.slices[type]
+            if (existingSlice != null && matched.directFlags[type]) {
+                if (!slice.contentEquals(existingSlice) ||
+                    (lastTypeSf != null && subframe <= lastTypeSf)
+                ) {
+                    return false
+                }
+            }
+        }
+        val prevSlice = matched?.slices?.get(type)
+        val shouldFork = matched != null &&
+            prevSlice != null &&
+            !prevSlice.contentEquals(slice) &&
+            matched.firstSubframe < subframe &&
+            matched.wordSubframes[type].any { it < subframe }
+
+        if (!shouldFork &&
+            matched != null &&
+            prevSlice != null &&
+            !prevSlice.contentEquals(slice) &&
+            matched.wordSubframes[type].any { it > subframe }
+        ) {
+            return false
+        }
+
+        if (shouldFork) {
+            val parent = matched
+            val prevParentLastSf = parent.lastUpdatedSubframe
+            val prevParentLastGst = parent.lastUpdatedGst
+            var maxCopiedSf: Gst? = null
+            val forked = CedBlock(
+                iod = parent.iod,
+                firstSubframe = subframe,
+                lastUpdatedSubframe = subframe,
+                lastUpdatedGst = gst,
+                forkedAtSubframe = subframe
+            )
+            for (t in 1..5) {
+                forked.slices[t] = parent.slices[t]
+                forked.directFlags[t] = parent.directFlags[t]
+                forked.wordFixedGst[t] = parent.wordFixedGst[t]
+                for (sf in parent.wordSubframes[t]) {
+                    forked.wordSubframes[t].addLast(sf)
+                }
+                val lastSf = forked.wordSubframes[t].lastOrNull()
+                if (lastSf != null && (maxCopiedSf == null || lastSf > maxCopiedSf)) {
+                    maxCopiedSf = lastSf
+                }
+            }
+            for (sf in forked.wordSubframes[5]) {
+                parent.wt5Gsts[sf]?.let { forked.wt5Gsts[sf] = it }
+            }
+            forked.slices[type] = slice
+            forked.directFlags[type] = direct
+            forked.wordFixedGst[type] = gst
+            forked.recordWordSubframe(type, subframe)
+            if (maxCopiedSf != null && maxCopiedSf > forked.lastUpdatedSubframe) {
+                forked.lastUpdatedSubframe = maxCopiedSf
+            }
+            if (prevParentLastSf >= subframe && prevParentLastGst > forked.lastUpdatedGst) {
+                forked.lastUpdatedGst = prevParentLastGst
+            }
+            if (forked.isComplete) forked.recomputeGstCompleted()
+            rollbackBlockFrom(parent, subframe, maxWordType = 5)
+            insertBlock(blocks, forked)
+            propagateWt5UndosOnFork(svn, subframe, parent, forked)
+            if (direct) {
+                directCedIods.getOrPut(svn) { HashMap() }[subframe] = iod
+            }
+        } else {
+            val block = matched ?: CedBlock(iod, subframe, subframe, gst).also {
+                insertBlock(blocks, it)
+            }
+            val sliceChanged = prevSlice == null || !prevSlice.contentEquals(slice)
+            if (sliceChanged) {
+                block.slices[type] = slice
+                block.wordFixedGst[type] = gst
+            }
+            if (direct) {
+                block.directFlags[type] = true
+                directCedIods.getOrPut(svn) { HashMap() }[subframe] = iod
+            }
+            block.recordWordSubframe(type, subframe)
+            updateFirstSubframe(blocks, block, subframe)
+            if (subframe > block.lastUpdatedSubframe) block.lastUpdatedSubframe = subframe
+            if (gst > block.lastUpdatedGst) block.lastUpdatedGst = gst
+            if (sliceChanged && block.isComplete) {
+                block.recomputeGstCompleted()
+            }
+        }
+
+        val sfIods = subframeIods.getOrPut(svn) { HashMap() }
+        val prevIod = sfIods[subframe]
+        val updatedIod = when {
+            prevIod == null -> iod
+            prevIod == iod -> iod
+            else -> AMBIGUOUS_IOD
+        }
+        sfIods[subframe] = updatedIod
+        if (prevIod != null && prevIod != AMBIGUOUS_IOD && updatedIod == AMBIGUOUS_IOD) {
+            undoSubframeWt5(svn, subframe)
+        }
+
+        val kept = keptWt5[svn]
+        if (kept != null) {
+            when {
+                kept.subframe == subframe -> {
+                    keptWt5.remove(svn)
+                    if (updatedIod == iod) {
+                        val linkGst = laterByPageEnd(kept.gst, gst)
+                        attachWt5(
+                            svn, subframe, linkGst, kept.slice, kept.direct, iod, deferred = true
+                        )
+                    }
+                }
+                kept.subframe < subframe -> keptWt5.remove(svn)
+            }
+        }
+        recordLatestTypeSubframe(svn, type, subframe)
+        advanceAndPruneCed(svn, subframe)
+        return true
+    }
+
+    private fun feedWt5(
+        svn: Int,
+        subframe: Gst,
+        gst: Gst,
+        word: ByteArray,
+        direct: Boolean
+    ): Boolean {
+        latestSubframeBySvn[svn]?.let {
+            if (subframe < it.subtractSubframesClamped(depthSubframes)) return false
+        }
+        if (!direct && latestTypeSubframes[svn]?.get(5)?.let { subframe < it } == true) {
+            return false
+        }
+        val part = CED_PART_BY_TYPE[5]!!
+        val slice = Bits.slice(word, part.from, part.length)
+        val sfIod = subframeIods[svn]?.get(subframe)
+        if (sfIod == null) {
+            val existing = keptWt5[svn]
+            if (existing != null) {
+                if (subframe < existing.subframe) return false
+                if (subframe == existing.subframe) {
+                    if (!direct && existing.direct) return false
+                    if (existing.slice.contentEquals(slice)) {
+                        keptWt5[svn] = KeptWt5(
+                            subframe = subframe,
+                            gst = earlierByPageEnd(existing.gst, gst),
+                            slice = existing.slice,
+                            direct = existing.direct || direct
+                        )
+                        recordLatestTypeSubframe(svn, 5, subframe)
+                        advanceAndPruneCed(svn, subframe)
+                        return true
+                    }
+                }
+            }
+            keptWt5[svn] = KeptWt5(subframe, gst, slice, direct)
+            recordLatestTypeSubframe(svn, 5, subframe)
+            advanceAndPruneCed(svn, subframe)
+            return true
+        }
+        if (sfIod == AMBIGUOUS_IOD) {
+            advanceAndPruneCed(svn, subframe)
+            return false
+        }
+        val linked = attachWt5(svn, subframe, gst, slice, direct, sfIod, deferred = false)
+        if (linked) recordLatestTypeSubframe(svn, 5, subframe)
+        advanceAndPruneCed(svn, subframe)
+        return linked
+    }
+
+    private fun attachWt5(
+        svn: Int,
+        subframe: Gst,
+        gst: Gst,
+        slice: ByteArray,
+        direct: Boolean,
+        iod: Int,
+        deferred: Boolean = false
+    ): Boolean {
+        val blocks = cedBlocks[svn] ?: return false
+        var b: CedBlock? = null
+        for (i in blocks.size - 1 downTo 0) {
+            val candidate = blocks[i]
+            if (candidate.iod == iod &&
+                candidate.firstSubframe <= subframe &&
+                withinIodWrap(gst, candidate.lastUpdatedGst)
+            ) {
+                b = candidate
+                break
+            }
+        }
+        if (b == null) return false
+        val existing = b.slices[5]
+        val lastWt5Sf = b.wordSubframes[5].lastOrNull()
+        if (existing == null) {
+            val prevLastUpdatedGst = b.lastUpdatedGst
+            b.slices[5] = slice
+            b.directFlags[5] = direct
+            b.wordFixedGst[5] = gst
+            b.recordWordSubframe(5, subframe)
+            b.recordWt5Gst(subframe, gst)
+            updateFirstSubframe(blocks, b, subframe)
+            if (subframe > b.lastUpdatedSubframe) b.lastUpdatedSubframe = subframe
+            val bumpedGst = if (gst > prevLastUpdatedGst) {
+                b.lastUpdatedGst = gst
+                gst
+            } else {
+                null
+            }
+            if (b.isComplete) b.recomputeGstCompleted()
+            recordWt5Undo(
+                svn,
+                subframe,
+                Wt5Undo.InitialAttach(b, prevLastUpdatedGst, bumpedGst, deferred)
+            )
+            if (deferred) wt5DeferredLinks++
+            return true
+        }
+        if (existing.contentEquals(slice)) {
+            if (!direct) {
+                if (lastWt5Sf != null && subframe < lastWt5Sf) return false
+                if (b.directFlags[5] && lastWt5Sf != null && subframe <= lastWt5Sf) return false
+            }
+            val prevDirect = b.directFlags[5]
+            val prevSize = b.wordSubframes[5].size
+            val prevLastUpdatedGst = b.lastUpdatedGst
+            if (direct) b.directFlags[5] = true
+            b.recordWordSubframe(5, subframe)
+            b.recordWt5Gst(subframe, gst)
+            val addedSubframe = b.wordSubframes[5].size > prevSize
+            updateFirstSubframe(blocks, b, subframe)
+            if (subframe > b.lastUpdatedSubframe) b.lastUpdatedSubframe = subframe
+            val bumpedGst = if (gst > prevLastUpdatedGst) {
+                b.lastUpdatedGst = gst
+                gst
+            } else {
+                null
+            }
+            recordWt5Undo(
+                svn,
+                subframe,
+                Wt5Undo.SameSliceRefresh(
+                    block = b,
+                    prevDirect = prevDirect,
+                    addedSubframe = addedSubframe,
+                    prevLastUpdatedGst = prevLastUpdatedGst,
+                    addedGst = bumpedGst,
+                    wasDeferred = deferred
+                )
+            )
+            if (deferred) wt5DeferredLinks++
+            return true
+        }
+        // WT 5 authenticated 67-bit slice changed under the same IODnav: fork a new block
+        if (!direct) {
+            if (b.directFlags[5]) return false
+            if (lastWt5Sf != null && subframe < lastWt5Sf) return false
+        }
+        val prevParentLastSf = b.lastUpdatedSubframe
+        val prevParentLastGst = b.lastUpdatedGst
+        var maxCopiedSf: Gst? = null
+        val forked = CedBlock(
+            iod = b.iod,
+            firstSubframe = subframe,
+            lastUpdatedSubframe = subframe,
+            lastUpdatedGst = gst,
+            forkedAtSubframe = subframe
+        )
+        for (t in 1..4) {
+            forked.slices[t] = b.slices[t]
+            forked.directFlags[t] = b.directFlags[t]
+            forked.wordFixedGst[t] = b.wordFixedGst[t]
+            for (sf in b.wordSubframes[t]) {
+                forked.wordSubframes[t].addLast(sf)
+            }
+            val lastSf = forked.wordSubframes[t].lastOrNull()
+            if (lastSf != null && (maxCopiedSf == null || lastSf > maxCopiedSf)) {
+                maxCopiedSf = lastSf
+            }
+        }
+        forked.slices[5] = slice
+        forked.directFlags[5] = direct
+        forked.wordFixedGst[5] = gst
+        forked.wordSubframes[5].addLast(subframe)
+        forked.recordWt5Gst(subframe, gst)
+        if (maxCopiedSf != null && maxCopiedSf > forked.lastUpdatedSubframe) {
+            forked.lastUpdatedSubframe = maxCopiedSf
+        }
+        if (prevParentLastSf >= subframe && prevParentLastGst > forked.lastUpdatedGst) {
+            forked.lastUpdatedGst = prevParentLastGst
+        }
+        if (forked.isComplete) forked.recomputeGstCompleted()
+
+        val removedSubframes = if (b.firstSubframe < subframe) {
+            rollbackBlockFrom(b, subframe, maxWordType = 4)
+        } else {
+            Array(5) { emptyList() }
+        }
+        insertBlock(blocks, forked)
+        recordWt5Undo(
+            svn,
+            subframe,
+            Wt5Undo.Fork(
+                parent = b,
+                forked = forked,
+                removedSubframes = removedSubframes,
+                prevParentLastUpdatedSubframe = prevParentLastSf,
+                prevParentLastUpdatedGst = prevParentLastGst,
+                wasDeferred = deferred
+            )
+        )
+        if (deferred) wt5DeferredLinks++
+        return true
+    }
+
+    private fun rollbackBlockFrom(
+        block: CedBlock,
+        subframe: Gst,
+        maxWordType: Int
+    ): Array<List<Gst>> {
+        val removed = Array<List<Gst>>(maxWordType + 1) { emptyList() }
+        for (t in 1..maxWordType) {
+            val deque = block.wordSubframes[t]
+            var popped: MutableList<Gst>? = null
+            while (deque.isNotEmpty() && deque.last() >= subframe) {
+                if (popped == null) popped = ArrayList()
+                val removedSf = deque.removeLast()
+                if (t == 5) block.wt5Gsts.remove(removedSf)
+                popped.add(removedSf)
+            }
+            if (popped != null) removed[t] = popped
+        }
+        var maxSf: Gst? = null
+        for (t in 1..5) {
+            val lastSf = block.wordSubframes[t].lastOrNull()
+            if (lastSf != null && (maxSf == null || lastSf > maxSf)) {
+                maxSf = lastSf
+            }
+        }
+        block.lastUpdatedSubframe = maxSf ?: subframe.subtractSubframesClamped(1)
+        val rollbackMaxGst = block.lastUpdatedSubframe.addSubframes(1).subtractSecondsClamped(1)
+        if (block.lastUpdatedGst > rollbackMaxGst) {
+            block.lastUpdatedGst = rollbackMaxGst
+        }
+        return removed
+    }
+
+    private fun recordLatestTypeSubframe(svn: Int, type: Int, subframe: Gst) {
+        val arr = latestTypeSubframes.getOrPut(svn) { arrayOfNulls(6) }
+        val prev = arr[type]
+        if (prev == null || subframe > prev) {
+            arr[type] = subframe
+        }
+    }
+
+    private fun recordWt5Undo(svn: Int, subframe: Gst, undo: Wt5Undo) {
+        subframeWt5Undos
+            .getOrPut(svn) { HashMap() }
+            .getOrPut(subframe) { ArrayList(2) }
+            .add(undo)
+    }
+
+    private fun propagateWt5UndosOnFork(
+        svn: Int,
+        subframe: Gst,
+        parent: CedBlock,
+        forked: CedBlock
+    ) {
+        val existingUndos = subframeWt5Undos[svn]?.get(subframe) ?: return
+        var hadInitialAttach = false
+        var hadRefresh = false
+        var earliestRefreshPrevDirect = false
+        var anyRefreshAddedSubframe = false
+        for (u in existingUndos) {
+            when (u) {
+                is Wt5Undo.InitialAttach -> if (u.block === parent) hadInitialAttach = true
+                is Wt5Undo.SameSliceRefresh -> if (u.block === parent) {
+                    if (!hadRefresh) {
+                        hadRefresh = true
+                        earliestRefreshPrevDirect = u.prevDirect
+                    }
+                    if (u.addedSubframe) anyRefreshAddedSubframe = true
+                }
+                is Wt5Undo.Fork -> Unit
+            }
+        }
+        if (hadInitialAttach) {
+            recordWt5Undo(
+                svn,
+                subframe,
+                Wt5Undo.InitialAttach(
+                    block = forked,
+                    prevLastUpdatedGst = forked.lastUpdatedGst,
+                    addedGst = null,
+                    wasDeferred = false
+                )
+            )
+        } else if (hadRefresh) {
+            recordWt5Undo(
+                svn,
+                subframe,
+                Wt5Undo.SameSliceRefresh(
+                    block = forked,
+                    prevDirect = earliestRefreshPrevDirect,
+                    addedSubframe = anyRefreshAddedSubframe,
+                    prevLastUpdatedGst = forked.lastUpdatedGst,
+                    addedGst = null,
+                    wasDeferred = false
+                )
+            )
+        }
+    }
+
+    private fun undoSubframeWt5(svn: Int, subframe: Gst) {
+        val undos = subframeWt5Undos[svn]?.remove(subframe) ?: return
+        for (i in undos.size - 1 downTo 0) {
+            val undo = undos[i]
+            when (undo) {
+                is Wt5Undo.InitialAttach -> {
+                    val b = undo.block
+                    b.wordSubframes[5].remove(subframe)
+                    b.wt5Gsts.remove(subframe)
+                    val remainingFirst = b.wordSubframes[5].firstOrNull()
+                    if (remainingFirst == null) {
+                        b.slices[5] = null
+                        b.directFlags[5] = false
+                        b.wordFixedGst[5] = null
+                        b.gstCompleted = null
+                    } else {
+                        b.wordFixedGst[5] = b.wt5Gsts[remainingFirst] ?: remainingFirst
+                        if (b.isComplete) b.recomputeGstCompleted()
+                    }
+                    if (undo.addedGst != null &&
+                        b.lastUpdatedGst == undo.addedGst &&
+                        undo.prevLastUpdatedGst < b.lastUpdatedGst
+                    ) {
+                        b.lastUpdatedGst = undo.prevLastUpdatedGst
+                    }
+                }
+                is Wt5Undo.SameSliceRefresh -> {
+                    val b = undo.block
+                    if (b.wordSubframes[5].none { it > subframe }) {
+                        b.directFlags[5] = undo.prevDirect
+                    }
+                    if (undo.addedSubframe) {
+                        b.wordSubframes[5].remove(subframe)
+                        b.wt5Gsts.remove(subframe)
+                    }
+                    if (undo.addedGst != null &&
+                        b.lastUpdatedGst == undo.addedGst &&
+                        undo.prevLastUpdatedGst < b.lastUpdatedGst
+                    ) {
+                        b.lastUpdatedGst = undo.prevLastUpdatedGst
+                    }
+                }
+                is Wt5Undo.Fork -> {
+                    val blocks = cedBlocks[svn]
+                    val parent = undo.parent
+                    val forked = undo.forked
+                    val nextWt5Sf = forked.wordSubframes[5].firstOrNull { it > subframe }
+                    if (nextWt5Sf == null) {
+                        if (blocks != null) {
+                            val idx = blocks.indexOfFirst { it === forked }
+                            if (idx >= 0) blocks.removeAt(idx)
+                        }
+                        for (t in 1..4) {
+                            for (sf in undo.removedSubframes[t]) {
+                                parent.recordWordSubframe(t, sf)
+                            }
+                            val fSlice = forked.slices[t]
+                            if (fSlice != null) {
+                                val pSlice = parent.slices[t]
+                                val transferSlice = pSlice == null ||
+                                    (!pSlice.contentEquals(fSlice) &&
+                                        parent.wordSubframes[t].none { it < subframe })
+                                if (transferSlice) {
+                                    parent.slices[t] = fSlice
+                                    parent.directFlags[t] = forked.directFlags[t]
+                                    parent.wordFixedGst[t] = forked.wordFixedGst[t]
+                                    forked.wordFixedGst[t]?.let { fGst ->
+                                        if (fGst > parent.lastUpdatedGst) {
+                                            parent.lastUpdatedGst = fGst
+                                        }
+                                    }
+                                    for (sf in forked.wordSubframes[t]) {
+                                        parent.recordWordSubframe(t, sf)
+                                    }
+                                } else if (pSlice.contentEquals(fSlice)) {
+                                    if (forked.directFlags[t]) parent.directFlags[t] = true
+                                    for (sf in forked.wordSubframes[t]) {
+                                        parent.recordWordSubframe(t, sf)
+                                    }
+                                }
+                            }
+                        }
+                        if (undo.prevParentLastUpdatedSubframe > parent.lastUpdatedSubframe) {
+                            parent.lastUpdatedSubframe = undo.prevParentLastUpdatedSubframe
+                        }
+                        if (undo.prevParentLastUpdatedGst > parent.lastUpdatedGst) {
+                            parent.lastUpdatedGst = undo.prevParentLastUpdatedGst
+                        }
+                        for (t in 1..5) {
+                            val lastSf = parent.wordSubframes[t].lastOrNull()
+                            if (lastSf != null && lastSf > parent.lastUpdatedSubframe) {
+                                parent.lastUpdatedSubframe = lastSf
+                            }
+                        }
+                        if (parent.lastUpdatedSubframe > parent.lastUpdatedGst.subframe()) {
+                            parent.lastUpdatedGst = parent.lastUpdatedSubframe
+                        }
+                        if (parent.isComplete) parent.recomputeGstCompleted()
+                        if (blocks != null && blocks.none { it === parent }) {
+                            insertBlock(blocks, parent)
+                        }
+                    } else {
+                        forked.wordSubframes[5].remove(subframe)
+                        forked.wt5Gsts.remove(subframe)
+                        forked.wordFixedGst[5] = forked.wt5Gsts[nextWt5Sf] ?: nextWt5Sf
+                        if (forked.isComplete) forked.recomputeGstCompleted()
+                        forked.firstSubframe = nextWt5Sf
+                        forked.forkedAtSubframe = nextWt5Sf
+                        if (blocks != null) {
+                            val idx = blocks.indexOfFirst { it === forked }
+                            if (idx >= 0) {
+                                blocks.removeAt(idx)
+                                insertBlock(blocks, forked)
+                            }
+                        }
+                        for (t in 1..4) {
+                            for (sf in undo.removedSubframes[t]) {
+                                if (sf < nextWt5Sf) parent.recordWordSubframe(t, sf)
+                            }
+                            val fSlice = forked.slices[t]
+                            if (fSlice != null) {
+                                val pSlice = parent.slices[t]
+                                val transferSlice = pSlice == null ||
+                                    (!pSlice.contentEquals(fSlice) &&
+                                        parent.wordSubframes[t].none { it < subframe })
+                                if (transferSlice) {
+                                    parent.slices[t] = fSlice
+                                    parent.directFlags[t] = forked.directFlags[t]
+                                    parent.wordFixedGst[t] = forked.wordFixedGst[t]
+                                    for (sf in forked.wordSubframes[t]) {
+                                        if (sf < nextWt5Sf) parent.recordWordSubframe(t, sf)
+                                    }
+                                } else if (pSlice.contentEquals(fSlice)) {
+                                    if (forked.directFlags[t] &&
+                                        forked.wordSubframes[t].any {
+                                            it >= subframe && it < nextWt5Sf
+                                        }
+                                    ) {
+                                        parent.directFlags[t] = true
+                                    }
+                                    for (sf in forked.wordSubframes[t]) {
+                                        if (sf < nextWt5Sf) parent.recordWordSubframe(t, sf)
+                                    }
+                                }
+                            }
+                        }
+                        var maxSf: Gst? = null
+                        for (t in 1..5) {
+                            val lastSf = parent.wordSubframes[t].lastOrNull()
+                            if (lastSf != null && (maxSf == null || lastSf > maxSf)) {
+                                maxSf = lastSf
+                            }
+                        }
+                        val maxAllowedSf = nextWt5Sf.subtractSubframesClamped(1)
+                        val prevClampedSf = minOf(undo.prevParentLastUpdatedSubframe, maxAllowedSf)
+                        var targetLastSf = maxOf(
+                            minOf(parent.lastUpdatedSubframe, maxAllowedSf),
+                            prevClampedSf
+                        )
+                        if (maxSf != null && maxSf > targetLastSf) {
+                            targetLastSf = maxSf
+                        }
+                        parent.lastUpdatedSubframe = targetLastSf
+                        val maxAllowedGst = parent.lastUpdatedSubframe
+                            .addSubframes(1)
+                            .subtractSecondsClamped(1)
+                        var targetLastGst = maxOf(
+                            parent.lastUpdatedGst,
+                            undo.prevParentLastUpdatedGst
+                        )
+                        if (targetLastGst > maxAllowedGst) {
+                            targetLastGst = maxAllowedGst
+                        }
+                        if (parent.lastUpdatedSubframe > targetLastGst.subframe()) {
+                            targetLastGst = parent.lastUpdatedSubframe
+                        }
+                        parent.lastUpdatedGst = targetLastGst
+                        if (parent.isComplete) parent.recomputeGstCompleted()
+                        if (blocks != null && blocks.none { it === parent }) {
+                            insertBlock(blocks, parent)
+                        }
+                    }
+                }
+            }
+            if (undo.wasDeferred) wt5DeferredLinks--
+        }
+    }
+
+    private fun findMatchingBlock(
+        blocks: MutableList<CedBlock>,
+        iod: Int,
+        subframe: Gst,
+        gst: Gst,
+        latestSubframe: Gst?
+    ): CedBlock? {
+        if (blocks.isEmpty()) return null
+        var active = blocks[0]
+        for (i in 1 until blocks.size) {
+            val b = blocks[i]
+            if (b.lastUpdatedSubframe >= active.lastUpdatedSubframe) {
+                active = b
+            }
+        }
+        if (active.iod == iod &&
+            active.firstSubframe <= subframe &&
+            withinIodWrap(gst, active.lastUpdatedGst)
+        ) {
+            return active
+        }
+        if (latestSubframe != null && subframe <= latestSubframe) {
+            for (i in blocks.size - 1 downTo 0) {
+                val b = blocks[i]
+                if (b.iod == iod &&
+                    b.firstSubframe <= subframe &&
+                    withinIodWrap(gst, b.lastUpdatedGst)
+                ) {
+                    return b
+                }
+            }
+            for (b in blocks) {
+                if (b.iod == iod && withinIodWrap(gst, b.lastUpdatedGst)) {
+                    if (b.forkedAtSubframe == null &&
+                        subframe < b.firstSubframe &&
+                        blocks.none {
+                            it !== b && it.iod != iod &&
+                                it.firstSubframe > subframe && it.firstSubframe < b.firstSubframe
+                        }
+                    ) {
+                        return b
+                    }
+                    break
+                }
+            }
+        }
+        return null
+    }
+
+    private fun updateFirstSubframe(blocks: MutableList<CedBlock>, block: CedBlock, subframe: Gst) {
+        val floor = block.forkedAtSubframe
+        val target = if (floor != null && subframe < floor) floor else subframe
+        if (target < block.firstSubframe) {
+            block.firstSubframe = target
+            val idx = blocks.indexOfFirst { it === block }
+            if (idx > 0 && blocks[idx - 1].firstSubframe > target) {
+                blocks.removeAt(idx)
+                insertBlock(blocks, block)
+            }
+        }
+    }
+
+    private fun insertBlock(blocks: MutableList<CedBlock>, block: CedBlock) {
+        if (blocks.isEmpty() || blocks.last().firstSubframe <= block.firstSubframe) {
+            blocks.add(block)
+            return
+        }
+        var idx = blocks.size
+        while (idx > 0 && blocks[idx - 1].firstSubframe > block.firstSubframe) {
+            idx--
+        }
+        blocks.add(idx, block)
+    }
+
+    private fun advanceAndPruneCed(svn: Int, subframe: Gst) {
+        val prev = latestSubframeBySvn[svn]
+        val latest = if (prev == null || subframe > prev) {
+            latestSubframeBySvn[svn] = subframe
+            subframe
+        } else {
+            prev
+        }
+        val oldest = latest.subtractSubframesClamped(depthSubframes)
+        cedBlocks[svn]?.let { blocks ->
+            val it = blocks.iterator()
+            while (it.hasNext()) {
+                val b = it.next()
+                if (b.lastUpdatedSubframe < oldest) {
+                    it.remove()
+                } else {
+                    for (t in 1..5) {
+                        val deque = b.wordSubframes[t]
+                        while (deque.size > 1 && deque[1] <= oldest) {
+                            val removedSf = deque.removeFirst()
+                            if (t == 5) b.wt5Gsts.remove(removedSf)
+                        }
+                    }
+                }
+            }
+        }
+        keptWt5[svn]?.let { kept ->
+            if (kept.subframe < oldest) keptWt5.remove(svn)
+        }
+        directCedIods[svn]?.keys?.removeAll { it < oldest }
+        subframeIods[svn]?.keys?.removeAll { it < oldest }
+        subframeWt5Undos[svn]?.keys?.removeAll { it < oldest }
     }
 
     private fun latest(svn: Int, type: Int, subframe: Gst): Entry? =
@@ -701,19 +1643,105 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
     private class Part(val type: Int, val from: Int, val to: Int, val length: Int)
 
     /** ADKD 0 / 12: ephemeris, clock and status from word types 1 to 5 (549 bits) */
-    fun cedAndStatus(svn: Int, subframe: Gst): NavData? =
+    fun cedAndStatus(svn: Int, subframe: Gst): NavData? = if (iodGrouping) {
+        cedAndStatus(svn, subframe, cop = null, forwardDeadline = null)
+    } else {
         assemble(svn, subframe, CED_PARTS, CED_BITS)
+    }
+
+    /**
+     * ADKD 0 / 12 lookup with deterministic IOD-grouped block selection and optional
+     * Receiver-Guidelines-compliant forward IOD linking up to [forwardDeadline]. Forward linking
+     * operates on the selected IOD-grouped block whenever its completion page ends at or before
+     * [forwardDeadline]: in nominal E1-B this forward-links WT 2/4 at slots 0-1 (since WT 5 at
+     * slot 12 ends at +27 s), while permitting an earlier-slot WT 5 arriving before the deadline.
+     */
+    fun cedAndStatus(svn: Int, gstNav: Gst, cop: Int?, forwardDeadline: Gst?): NavData? {
+        if (!iodGrouping) {
+            return assemble(svn, gstNav, CED_PARTS, CED_BITS)
+        }
+        val blocks = cedBlocks[svn] ?: return null
+        var newestIodSf: Gst? = null
+        var tied: MutableList<CedBlock>? = null
+        for (b in blocks) {
+            if (b.firstSubframe > gstNav) continue
+            val iodSf = b.latestIodSubframeAtOrBefore(gstNav) ?: continue
+            if (newestIodSf == null || iodSf > newestIodSf) {
+                newestIodSf = iodSf
+                tied = ArrayList<CedBlock>(2).apply { add(b) }
+            } else if (iodSf == newestIodSf) {
+                tied!!.add(b)
+            }
+        }
+        if (newestIodSf == null || tied == null) return null
+
+        var target: CedBlock? = null
+        if (cop != null && cop >= 2 && newestIodSf == gstNav) {
+            for (b in tied) {
+                if (b.firstSubframe < gstNav &&
+                    (target == null || b.firstSubframe >= target.firstSubframe)
+                ) {
+                    target = b
+                }
+            }
+        }
+        if (target == null) {
+            for (b in tied) {
+                if (target == null || b.firstSubframe >= target.firstSubframe) {
+                    target = b
+                }
+            }
+        }
+        val selected = target ?: return null
+        if (!selected.isComplete) return null
+        val completed = selected.gstCompleted ?: return null
+
+        val allInNav = selected.allWordsReceivedAtOrBefore(gstNav) && completed.subframe() <= gstNav
+        return if (allInNav) {
+            if (forwardDeadline != null && effectivePageEnd(completed) > forwardDeadline) {
+                return null
+            }
+            val wt5Sf = selected.latestWordSubframeAtOrBefore(5, gstNav) ?: return null
+            val maxAge = maxOf(
+                gstNav.subframesSince(newestIodSf),
+                gstNav.subframesSince(wt5Sf)
+            )
+            NavData(selected.assembleBits(), CED_BITS, maxAge, forwardLinked = false)
+        } else {
+            if (forwardDeadline == null || effectivePageEnd(completed) > forwardDeadline) {
+                return null
+            }
+            val wt5Sf = selected.latestWordSubframeAtOrBefore(5, gstNav)
+            val wt5Age = if (wt5Sf != null) gstNav.subframesSince(wt5Sf) else 0
+            val maxAge = maxOf(gstNav.subframesSince(newestIodSf), wt5Age)
+            NavData(selected.assembleBits(), CED_BITS, maxAge, forwardLinked = true)
+        }
+    }
 
     /** ADKD 4: timing parameters from word types 6 and 10 (141 bits) */
     fun timing(svn: Int, subframe: Gst): NavData? =
         assemble(svn, subframe, TIMING_PARTS, TIMING_BITS)
 
-    fun clear() = words.clear()
+    fun clear() {
+        words.clear()
+        cedBlocks.clear()
+        keptWt5.clear()
+        subframeIods.clear()
+        directCedIods.clear()
+        latestTypeSubframes.clear()
+        subframeWt5Undos.clear()
+        latestSubframeBySvn.clear()
+        wt5DeferredLinks = 0
+    }
 
     companion object {
         const val CED_BITS = 549
         const val TIMING_BITS = 141
+        /** Guard against 10-bit IODnav reuse after 4 hours (14,400 s) */
+        internal const val IOD_WRAP_SECONDS = 14_400L
+        private const val AMBIGUOUS_IOD = -1
         private val STORED_TYPES = setOf(1, 2, 3, 4, 5, 6, 10)
+        private val TIMING_TYPES = setOf(6, 10)
         private val CED_PARTS = listOf(
             Part(1, 6, 0, 120),
             Part(2, 6, 120, 120),
@@ -725,5 +1753,39 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
             Part(6, 6, 0, 99),
             Part(10, 86, 99, 42)
         )
+        private val CED_PART_BY_TYPE: Array<Part?> = arrayOfNulls<Part>(6).apply {
+            for (p in CED_PARTS) this[p.type] = p
+        }
+
+        private fun withinIodWrap(a: Gst, b: Gst): Boolean =
+            kotlin.math.abs(a.totalSeconds - b.totalSeconds) <= IOD_WRAP_SECONDS
+
+        /**
+         * End of the 2 s page starting at [gst], or `sf + 31 s` when [gst] is subframe-aligned.
+         * Page 14 of a subframe spans `[sf + 29, sf + 31]`, so `sf + 31 s` is the tight upper
+         * bound over all 15 pages in [laterByPageEnd] while failing closed against every valid
+         * `forwardDeadline` (`<= sf + 25 s`) and still permitting `timeCertain = false` words in
+         * `gstNav` (`gstNav + 31 <= gstMack + 3 <= forwardDeadline`).
+         */
+        private fun effectivePageEnd(gst: Gst): Gst =
+            if (gst.isSubframe) gst.addSubframes(1).addSeconds(1) else gst.addSeconds(2)
+
+        private fun earlierByPageEnd(a: Gst, b: Gst): Gst {
+            val aEnd = effectivePageEnd(a)
+            val bEnd = effectivePageEnd(b)
+            return if (aEnd < bEnd || (aEnd == bEnd && a <= b)) a else b
+        }
+
+        private fun laterByPageEnd(a: Gst, b: Gst): Gst {
+            val aEnd = effectivePageEnd(a)
+            val bEnd = effectivePageEnd(b)
+            return if (aEnd > bEnd || (aEnd == bEnd && a >= b)) a else b
+        }
+
+        private fun Gst.subtractSecondsClamped(seconds: Long): Gst =
+            Gst.fromTotalSeconds(maxOf(0L, totalSeconds - seconds))
+
+        private fun Gst.subtractSubframesClamped(subframes: Int): Gst =
+            subtractSecondsClamped(subframes.toLong() * Gst.SECS_PER_SUBFRAME)
     }
 }

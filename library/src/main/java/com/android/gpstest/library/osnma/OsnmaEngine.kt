@@ -104,7 +104,7 @@ class OsnmaEngine internal constructor(
 
     private val pageStore = PageStore(PAGE_STORE_DEPTH)
     private val dsmAssembler = DsmAssembler()
-    private val navData = NavDataStore()
+    private val navData = NavDataStore(iodGrouping = config.iodNavDataLink)
 
     // Attempts to assemble and verify the TESLA key of each subframe
     private val keyAttempts = HashMap<Gst, Int>()
@@ -284,7 +284,7 @@ class OsnmaEngine internal constructor(
         // zero but is invalid (OSNMA SIS ICD section 2)
         if (page.wordType == DUMMY_WORD_TYPE) return true
 
-        navData.feed(svn, gst.subframe(), page.word)
+        navData.feed(svn, if (timeCertain) gst else gst.subframe(), page.word)
 
         if (page.osnmaEmpty) return true
         stats.osnmaPages++
@@ -646,7 +646,7 @@ class OsnmaEngine internal constructor(
                 pendingKroots[dsmId] = if (sameSnapshot) {
                     PendingKroot(
                         dsm,
-                        (existing!!.headers + headers).distinct(),
+                        (existing.headers + headers).distinct(),
                         minOf(existing.gst, gst),
                         dsmId,
                         receivedPaddingMask,
@@ -1178,13 +1178,22 @@ class OsnmaEngine internal constructor(
     // ------------------------------------------------------------------------------------------
 
     private fun processTags(key: TeslaKey) {
+        if (key.gstSubframe.totalSeconds < Gst.SECS_PER_SUBFRAME) return
         val gstMack = key.gstSubframe.addSeconds(-30)
-        val gstSlowMac = gstMack.addSeconds(-300)
         // The key that authenticates the MACSEQ of the Slow MAC MACK may be from the previous chain
-        val gstKeySlowMac = key.gstSubframe.addSeconds(-300)
-        val slowMacKey = keyForGst(gstKeySlowMac)?.let { k ->
-            val steps = k.gstSubframe.subframesSince(gstKeySlowMac)
-            if (steps >= 0) k.derive(steps) else null
+        val gstSlowMac = if (gstMack.totalSeconds >= SLOW_MAC_DELAY_SECONDS) {
+            gstMack.addSeconds(-SLOW_MAC_DELAY_SECONDS)
+        } else {
+            null
+        }
+        val slowMacKey = if (gstSlowMac != null) {
+            val gstKeySlowMac = key.gstSubframe.addSeconds(-SLOW_MAC_DELAY_SECONDS)
+            keyForGst(gstKeySlowMac)?.let { k ->
+                val steps = k.gstSubframe.subframesSince(gstKeySlowMac)
+                if (steps >= 0) k.derive(steps) else null
+            }
+        } else {
+            null
         }
         if (timeSync == TimeSync.NONE) return
         for (svn in 1..36) {
@@ -1192,7 +1201,7 @@ class OsnmaEngine internal constructor(
                 pageStore.get(svn, gstMack)
                     ?.let { processMack(it, key, key, gstMack, slowMac = false) }
             }
-            if (slowMacKey != null) {
+            if (slowMacKey != null && gstSlowMac != null) {
                 // slowMacKey authenticates the MACK; the current key authenticates its tags
                 pageStore.get(svn, gstSlowMac)
                     ?.let { processMack(it, slowMacKey, key, gstSlowMac, slowMac = true) }
@@ -1266,12 +1275,24 @@ class OsnmaEngine internal constructor(
             usable.add(j)
         }
 
-        val gstNav = gstMack.addSeconds(-30)
+        val gstNav = if (gstMack.totalSeconds >= Gst.SECS_PER_SUBFRAME) {
+            gstMack.addSeconds(-30)
+        } else {
+            null
+        }
+        val forwardDeadline = if (config.iodNavDataLink) {
+            computeForwardDeadline(
+                pages, chain, mack, tagKey, gstMack, msg, tag0Received, slowMac
+            )
+        } else {
+            null
+        }
         if (!slowMac) {
             // Tag0: self-authentication of the CED and status of the transmitting satellite
             if (tag0Received) {
                 verifyTagFor(
-                    tagKey, mack, 0, mack.cop, Adkd.INAV_CED, prna, prna, gstMack, gstNav, nmaStatus
+                    tagKey, mack, 0, mack.cop, Adkd.INAV_CED, prna, prna, gstMack, gstNav,
+                    nmaStatus, forwardDeadline
                 )
             }
             for (j in usable) {
@@ -1280,7 +1301,7 @@ class OsnmaEngine internal constructor(
                 if (navAdkd && tag.prnd in 1..36) {
                     verifyTagFor(
                         tagKey, mack, j, tag.cop, tag.adkd, tag.prnd, prna, gstMack, gstNav,
-                        nmaStatus
+                        nmaStatus, forwardDeadline
                     )
                 }
                 // Slow MAC tags need a key with an extra delay
@@ -1291,11 +1312,47 @@ class OsnmaEngine internal constructor(
                 if (tag.adkd == Adkd.SLOW_MAC && tag.prnd in 1..36) {
                     verifyTagFor(
                         tagKey, mack, j, tag.cop, Adkd.SLOW_MAC, tag.prnd, prna, gstMack, gstNav,
-                        nmaStatus
+                        nmaStatus, forwardDeadline
                     )
                 }
             }
         }
+    }
+
+    /**
+     * Latest page end GST eligible for forward IOD linking in [gstMack], strictly respecting
+     * OSNMA Receiver Guidelines v1.3 Sec. 2.1 (standard sync budget 30 s for ADKD 0, 330 s for
+     * ADKD 12) and Sec. 5.5.1 (not after the last bit of the last received Tag-Info field).
+     */
+    private fun computeForwardDeadline(
+        pages: PageStore.SubframePages,
+        chain: TeslaChain,
+        mack: Mack,
+        tagKey: TeslaKey,
+        gstMack: Gst,
+        msg: Int,
+        tag0Received: Boolean,
+        slowMac: Boolean
+    ): Gst? {
+        val syncSeconds = if (slowMac) SLOW_MAC_SYNC_SECONDS else STANDARD_SYNC_SECONDS
+        val keyStart = tagKey.gstSubframe.addSeconds(chain.keyStartOffsetSeconds)
+        if (keyStart.totalSeconds < syncSeconds) return null
+        val keyCutoff = keyStart.addSeconds(-syncSeconds)
+
+        val step = chain.tagSizeBits + 16
+        var lastTagInfoPage = if (tag0Received) (step - 1) / 32 else -1
+        for (j in 1 until mack.numTags) {
+            if (MacLookupTable.slot(chain.macLookupTable, msg, j) == null) continue
+            if (pages.hasMackBits(j * step + chain.tagSizeBits, 16)) {
+                lastTagInfoPage = maxOf(lastTagInfoPage, ((j + 1) * step - 1) / 32)
+            }
+        }
+        val tagInfoCutoff = if (lastTagInfoPage >= 0) {
+            gstMack.addSeconds(3 + 2 * lastTagInfoPage)
+        } else {
+            gstMack
+        }
+        return minOf(keyCutoff, tagInfoCutoff)
     }
 
     private fun verifyTagFor(
@@ -1307,8 +1364,9 @@ class OsnmaEngine internal constructor(
         prnd: Int,
         prna: Int,
         gstTag: Gst,
-        gstNav: Gst,
-        nmaStatus: NmaStatus
+        gstNav: Gst?,
+        nmaStatus: NmaStatus,
+        forwardDeadline: Gst?
     ) {
         val tagOffset = if (index == 0) 0 else mack.tag(index).tagOffset
         val tagLength = key.chain.tagSizeBits
@@ -1325,7 +1383,12 @@ class OsnmaEngine internal constructor(
             if (ok) stats.dummyTagsOk++ else stats.dummyTagsFailed++
             return
         }
-        val nav = if (isTiming) navData.timing(prnd, gstNav) else navData.cedAndStatus(prnd, gstNav)
+        if (gstNav == null) return
+        val nav = when {
+            isTiming -> navData.timing(prnd, gstNav)
+            config.iodNavDataLink -> navData.cedAndStatus(prnd, gstNav, cop, forwardDeadline)
+            else -> navData.cedAndStatus(prnd, gstNav)
+        }
         // The cut-off point (COP) limits how old the authenticated data can be
         if (nav == null || nav.maxAge + 1 > cop) return
         val ok = key.verifyTag(
@@ -1341,6 +1404,9 @@ class OsnmaEngine internal constructor(
                 Adkd.SLOW_MAC -> stats.tagsOkAdkd12++
                 else -> {}
             }
+            if (!isTiming && nav.forwardLinked) {
+                optStats.iodForwardLinkedTags++
+            }
             sat.tagsOk++
             // Only an operational or test NMA status lets the tag count towards authentication
             if (nmaStatus == NmaStatus.OPERATIONAL || nmaStatus == NmaStatus.TEST) {
@@ -1349,7 +1415,12 @@ class OsnmaEngine internal constructor(
                     rec.bits += tagLength
                     rec.by += prna
                     if (gstTag > rec.lastGst) rec.lastGst = gstTag
-                } else {
+                } else if (rec == null ||
+                    if (adkd == Adkd.SLOW_MAC) gstTag > rec.lastGst else gstTag >= rec.lastGst
+                ) {
+                    // Delayed Slow MAC tags must not overwrite a record from the same or newer
+                    // subframe, and skipped-key tags for older superseded data must not overwrite
+                    // a newer record; tags matching rec.data still accumulate above.
                     val fresh = AuthRecord(nav.bits, tagLength, gstTag).also { it.by += prna }
                     if (isTiming) sat.timing = fresh else sat.ced = fresh
                 }
@@ -1397,7 +1468,7 @@ class OsnmaEngine internal constructor(
         )
 
     internal val optimizationStatistics: OsnmaOptimizationStats
-        get() = optStats.copy()
+        get() = optStats.copy(wt5DeferredLinks = navData.wt5DeferredLinks)
 
     fun status(): OsnmaStatus {
         val now = latestGst
@@ -1469,6 +1540,9 @@ class OsnmaEngine internal constructor(
         private const val PAGE_STORE_DEPTH = 13
         /** Pages into the next subframe (6 s) to wait before flushing the previous subframe */
         private const val SUBFRAME_FLUSH_JITTER_PAGES = 3
+        private const val SLOW_MAC_DELAY_SECONDS = 300L
+        private const val STANDARD_SYNC_SECONDS = 30L
+        private const val SLOW_MAC_SYNC_SECONDS = STANDARD_SYNC_SECONDS + SLOW_MAC_DELAY_SECONDS
     }
 }
 
@@ -1536,7 +1610,9 @@ internal data class OsnmaOptimizationStats(
     var teslaKeysSearched: Int = 0,
     var dsmHeadersInferred: Int = 0,
     var krootVerifiedWithoutPadding: Int = 0,
-    var dsmBytesEvicted: Int = 0
+    var dsmBytesEvicted: Int = 0,
+    var iodForwardLinkedTags: Int = 0,
+    var wt5DeferredLinks: Int = 0
 )
 
 /**
