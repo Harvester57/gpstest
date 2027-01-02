@@ -51,6 +51,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.time.DateTimeException
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -199,15 +200,39 @@ enum class ReceiverClockStatus {
  * [OsnmaEngine] and publishes its status. Processing happens on a dedicated thread.
  */
 @Singleton
-class OsnmaRepository @Inject constructor(
-    private val context: Context,
-    private val prefs: SharedPreferences
+class OsnmaRepository internal constructor(
+    private val prefs: SharedPreferences,
+    private val prefKeys: OsnmaKeyStore.PrefKeys,
+    private val osnmaEnabledKey: String,
+    private val inavSeenKey: String,
+    private val executor: ScheduledExecutorService,
+    private val elapsedRealtimeMillis: () -> Long,
+    private val utcMillis: () -> Long,
+    private val observationPrefsProvider: () -> SharedPreferences?,
+    private val logDebug: (String) -> Unit,
+    private val logInfo: (String) -> Unit,
+    private val logWarn: (String) -> Unit
 ) {
-    private val executor = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "OSNMA") }
+    @Inject
+    constructor(
+        context: Context,
+        prefs: SharedPreferences
+    ) : this(
+        prefs = prefs,
+        prefKeys = OsnmaKeyStore.PrefKeys.from(context),
+        osnmaEnabledKey = context.getString(R.string.pref_key_osnma_enabled),
+        inavSeenKey = context.getString(R.string.pref_key_osnma_inav_seen),
+        executor = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "OSNMA") },
+        elapsedRealtimeMillis = SystemClock::elapsedRealtime,
+        utcMillis = System::currentTimeMillis,
+        observationPrefsProvider = { KnownIssuesStore.preferences(context) },
+        logDebug = { Log.d(TAG, it) },
+        logInfo = { Log.i(TAG, it) },
+        logWarn = { Log.w(TAG, it) }
+    )
 
     // Remembered so that the card can be shown right away on devices known to deliver I/NAV
-    private var inavSeen =
-        prefs.getBoolean(context.getString(R.string.pref_key_osnma_inav_seen), false)
+    private var inavSeen = prefs.getBoolean(inavSeenKey, false)
 
     private val _state = MutableStateFlow(
         OsnmaUiState(enabled = isEnabled(), inavSeenBefore = inavSeen)
@@ -225,7 +250,7 @@ class OsnmaRepository @Inject constructor(
     // without any Galileo pages, or the other way round
     private val otherChecks = NavMessageChecks()
     private var lastOtherArrivalMillis = 0L
-    private var lastPublishMillis = 0L
+    private var lastPublishMillis: Long? = null
     private var inavPages = 0L
     private var crcFailures = 0
     private var crcZeroFailures = 0
@@ -248,10 +273,12 @@ class OsnmaRepository @Inject constructor(
     private var networkTimeOffset: Long? = null
     private var networkTimeCheckedAt = 0L
     private var engineKeys: Set<String> = emptySet()
-    private var lastKeySaveMillis = 0L
-    private var lastDsmSaveMillis = 0L
+    private var lastClearEpoch = OsnmaKeyStore.clearEpoch(prefs, prefKeys)
+    private var alertTriggered = false
+    private var lastKeySaveMillis: Long? = null
+    private var lastDsmSaveMillis: Long? = null
     private var lastSavedDsm: String? = null
-    private var lastNavDataSaveMillis = 0L
+    private var lastNavDataSaveMillis: Long? = null
     private var lastSavedNavData: String? = null
     private var lastVerifiedKroot: String? = null
     private var pagesWithoutTime = 0L
@@ -263,42 +290,49 @@ class OsnmaRepository @Inject constructor(
     // Results of the "Known Android issues" checks of earlier sessions, per Android build. In
     // their own preferences file, which isn't backed up or moved to another phone. Loaded in init,
     // so they aren't read from disk on the main thread, which creates this repository
-    private val observationPrefs by lazy { KnownIssuesStore.preferences(context) }
+    private val observationPrefs by lazy { observationPrefsProvider() }
     private var knownIssuesHistory = KnownIssuesHistory()
     private var knownIssueResults: Map<KnownIssue, IssueResult> = emptyMap()
 
     private val listener = object : OsnmaEngine.Listener {
         override fun onPublicKeyAuthenticated(key: OsnmaPublicKey) {
-            if (key.source != KeySource.BUILT_IN) OsnmaKeyStore.savePublicKey(context, prefs, key)
+            if (key.source != KeySource.BUILT_IN) {
+                OsnmaKeyStore.savePublicKeyIfEpoch(prefs, prefKeys, key, lastClearEpoch)
+            }
         }
 
         override fun onAlertMessage() {
             // All cryptographic material must be considered compromised (OSNMA SIS ICD 5.6)
-            OsnmaKeyStore.revokeAll(context, prefs)
+            lastSavedDsm = ""
+            lastSavedNavData = ""
+            alertTriggered = true
+            OsnmaKeyStore.revokeAll(prefs, prefKeys)
         }
 
         override fun onEvent(event: OsnmaEvent) {
-            Log.d(TAG, event.toString())
+            logDebug(event.toString())
         }
 
         override fun onTeslaKeyVerified(key: StoredTeslaKey) {
             // Keep the latest verified key for a warm start; no need to write every 30 s
-            val now = SystemClock.elapsedRealtime()
-            if (lastKeySaveMillis == 0L || now - lastKeySaveMillis >= KEY_SAVE_INTERVAL_MILLIS) {
-                lastKeySaveMillis = now
-                OsnmaKeyStore.saveTeslaKey(context, prefs, key)
+            val now = elapsedRealtimeMillis()
+            val lastSave = lastKeySaveMillis
+            if (lastSave == null || now - lastSave >= KEY_SAVE_INTERVAL_MILLIS) {
+                if (OsnmaKeyStore.saveTeslaKeyIfEpoch(prefs, prefKeys, key, lastClearEpoch)) {
+                    lastKeySaveMillis = now
+                }
             }
         }
 
         override fun onStoredKeyDiscarded() {
-            OsnmaKeyStore.clearTeslaKey(context, prefs)
+            OsnmaKeyStore.clearTeslaKeyIfEpoch(prefs, prefKeys, lastClearEpoch)
         }
 
         override fun onKrootVerified(kroot: BuiltInKroot) {
             val hex = kroot.encode()
             if (hex != lastVerifiedKroot) {
                 // Can be built into the app (GalileoKeys) to speed up the first session
-                Log.i(TAG, "Verified DSM-KROOT: $hex")
+                logInfo("Verified DSM-KROOT: $hex")
                 lastVerifiedKroot = hex
             }
         }
@@ -306,23 +340,29 @@ class OsnmaRepository @Inject constructor(
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
-            context.getString(R.string.pref_key_osnma_enabled) -> executor.execute {
+            osnmaEnabledKey -> executor.execute {
+                val cleared = handleExternalClearIfNeeded()
                 if (!isEnabled()) {
-                    resetEngine()
+                    if (!cleared) resetEngine()
                     otherChecks.reset()
                 }
                 publish(force = true)
             }
-            context.getString(R.string.pref_key_osnma_public_keys),
-            context.getString(R.string.pref_key_osnma_merkle_root) -> executor.execute {
-                applyStoredKeys()
+            prefKeys.publicKeys,
+            prefKeys.merkleRoot -> executor.execute {
+                if (!handleExternalClearIfNeeded()) {
+                    applyStoredKeys()
+                }
                 publish(force = true)
             }
-            context.getString(R.string.pref_key_osnma_nav_data) -> executor.execute {
-                val navDataKey = context.getString(R.string.pref_key_osnma_nav_data)
-                if (!prefs.contains(navDataKey) && !lastSavedNavData.isNullOrEmpty()) {
-                    resetEngine(saveCurrentState = false)
+            prefKeys.clearEpoch -> executor.execute {
+                if (handleExternalClearIfNeeded()) {
                     publish(force = true)
+                }
+            }
+            PreferenceUtils.KEY_SERVICE_TRACKING_ENABLED -> executor.execute {
+                if (!PreferenceUtils.isTrackingStarted(prefs)) {
+                    flushPersistedState()
                 }
             }
         }
@@ -331,8 +371,10 @@ class OsnmaRepository @Inject constructor(
     init {
         // First task on the executor: nothing else there uses the history before it's loaded
         executor.execute {
-            knownIssuesHistory = KnownIssuesStore.load(observationPrefs)
-            _state.value = _state.value.copy(knownIssuesHistory = knownIssuesHistory)
+            observationPrefs?.let {
+                knownIssuesHistory = KnownIssuesStore.load(it)
+                _state.value = _state.value.copy(knownIssuesHistory = knownIssuesHistory)
+            }
         }
         prefs.registerOnSharedPreferenceChangeListener(prefListener)
         // Republish regularly so that the UI notices when pages stop arriving
@@ -342,14 +384,40 @@ class OsnmaRepository @Inject constructor(
         )
     }
 
+    private fun hasExternalClear(): Boolean =
+        OsnmaKeyStore.clearEpoch(prefs, prefKeys) != lastClearEpoch
+
+    private fun handleExternalClearIfNeeded(): Boolean {
+        val currentEpoch = OsnmaKeyStore.clearEpoch(prefs, prefKeys)
+        if (currentEpoch == lastClearEpoch) return false
+        lastClearEpoch = currentEpoch
+        resetEngine(saveCurrentState = false)
+        return true
+    }
+
+    private fun flushPersistedState() {
+        if (handleExternalClearIfNeeded()) {
+            publish(force = true)
+            return
+        }
+        engine?.let {
+            saveDsm(it, force = true)
+            saveNavData(it, force = true)
+        }
+    }
+
     /**
      * Republishes while pages are expected, and starts over once none have arrived for
      * [RESET_GAP_MILLIS], e.g. after tracking stopped. Otherwise the card, the satellite seals and
      * logs would keep showing the old session's results until the next page arrives.
      */
     private fun checkStalled() {
+        if (handleExternalClearIfNeeded()) {
+            publish(force = true)
+            return
+        }
         if (inavPages == 0L && otherChecks.counts.messages == 0L) return
-        val now = SystemClock.elapsedRealtime()
+        val now = elapsedRealtimeMillis()
         if (lastArrivalMillis != 0L && now - lastArrivalMillis > RESET_GAP_MILLIS) {
             resetEngine()
             lastArrivalMillis = 0L
@@ -368,10 +436,10 @@ class OsnmaRepository @Inject constructor(
 
     private fun pagesStalled(): Boolean =
         inavPages > 0 && PreferenceUtils.isTrackingStarted(prefs) &&
-                SystemClock.elapsedRealtime() - lastArrivalMillis > STALL_MILLIS
+                elapsedRealtimeMillis() - lastArrivalMillis > STALL_MILLIS
 
     private fun isEnabled(): Boolean =
-        prefs.getBoolean(context.getString(R.string.pref_key_osnma_enabled), true)
+        prefs.getBoolean(osnmaEnabledKey, true)
 
     /**
      * Called for every navigation message received from the platform. OSNMA only uses Galileo
@@ -382,15 +450,39 @@ class OsnmaRepository @Inject constructor(
             checkOther(message)
             return
         }
-        val arrival = SystemClock.elapsedRealtime()
-        val wallClock = System.currentTimeMillis()
+        val arrival = elapsedRealtimeMillis()
+        val wallClock = utcMillis()
         val svid = message.svid
         val data = message.data ?: return
         val parityPassed = (message.status and GnssNavigationMessage.STATUS_PARITY_PASSED) != 0
         // For Galileo I/NAV: subframe number in the frame (1-24) and word type (0-63)
         val subframeNumber = message.messageId
         val submessageId = message.submessageId
+        submitGalileoMessage(
+            svid, data, parityPassed, arrival, wallClock, subframeNumber, submessageId
+        )
+    }
+
+    /**
+     * Queues a raw Galileo I/NAV message on the repository executor; separated from
+     * [onNavigationMessage] because Android's [GnssNavigationMessage] cannot be instantiated in
+     * pure-JVM unit tests.
+     */
+    internal fun submitGalileoMessage(
+        svid: Int,
+        data: ByteArray,
+        parityPassed: Boolean = true,
+        arrival: Long = elapsedRealtimeMillis(),
+        wallClock: Long = utcMillis(),
+        subframeNumber: Int = -1,
+        submessageId: Int = -1
+    ) {
+        val submitEpoch = OsnmaKeyStore.clearEpoch(prefs, prefKeys)
         executor.execute {
+            if (handleExternalClearIfNeeded()) {
+                publish(force = true)
+            }
+            if (submitEpoch != lastClearEpoch) return@execute
             process(svid, data, parityPassed, arrival, wallClock, subframeNumber, submessageId)
         }
     }
@@ -404,7 +496,7 @@ class OsnmaRepository @Inject constructor(
             else -> return
         }
         val data = message.data ?: return
-        val arrival = SystemClock.elapsedRealtime()
+        val arrival = elapsedRealtimeMillis()
         val svid = message.svid
         val messageId = message.messageId
         val submessageId = message.submessageId
@@ -428,6 +520,10 @@ class OsnmaRepository @Inject constructor(
         submessageId: Int
     ) {
         if (!isEnabled()) return
+        if (handleExternalClearIfNeeded()) {
+            publish(force = true)
+            return
+        }
         // After a long gap (tracking stopped), start over before reading the first page of the new
         // session: TESLA keys can only be followed for about a day and the time anchors are stale
         if (data.size >= InavPage.SIZE_BYTES &&
@@ -438,8 +534,7 @@ class OsnmaRepository @Inject constructor(
         val received = layout.read(data, submessageId)
         if (received == null) {
             pagesWrongSize++
-            Log.w(
-                TAG,
+            logWarn(
                 "Galileo I/NAV message with ${data.size} bytes instead of ${InavPage.SIZE_BYTES}"
             )
             publish(force = false)
@@ -450,7 +545,7 @@ class OsnmaRepository @Inject constructor(
         if (!inavSeen) {
             inavSeen = true
             prefs.edit()
-                .putBoolean(context.getString(R.string.pref_key_osnma_inav_seen), true)
+                .putBoolean(inavSeenKey, true)
                 .apply()
         }
         if (parityPassed) pagesParityPassed++
@@ -482,7 +577,7 @@ class OsnmaRepository @Inject constructor(
                 crcZeroFailures > crcFailures * 9 / 10
             ) {
                 trustPlatformParity = true
-                Log.w(TAG, "I/NAV CRC bits appear omitted (zero); trusting platform parity status")
+                logWarn("I/NAV CRC bits appear omitted (zero); trusting platform parity status")
             }
         }
         // Corrupted pages (and pages whose layout recovery failed) must not reach the time tracker
@@ -525,7 +620,9 @@ class OsnmaRepository @Inject constructor(
         } else {
             pagesWithoutTime++
         }
-        publish(force = false)
+        val forcePublish = alertTriggered
+        alertTriggered = false
+        publish(force = forcePublish)
     }
 
     /**
@@ -533,20 +630,24 @@ class OsnmaRepository @Inject constructor(
      * every part of the TESLA root key again (important on devices that miss most pages)
      */
     private fun saveDsm(e: OsnmaEngine, force: Boolean) {
-        val now = SystemClock.elapsedRealtime()
-        if (!force && lastDsmSaveMillis != 0L && now - lastDsmSaveMillis < KEY_SAVE_INTERVAL_MILLIS) {
+        if (hasExternalClear()) return
+        val now = elapsedRealtimeMillis()
+        val lastSave = lastDsmSaveMillis
+        if (!force && lastSave != null && now - lastSave < KEY_SAVE_INTERVAL_MILLIS) {
             return
         }
-        lastDsmSaveMillis = now
-        if (OsnmaKeyStore.isRevoked(context, prefs)) return
+        if (OsnmaKeyStore.isRevoked(prefs, prefKeys)) return
         val dsm = e.exportDsm()
         if (dsm == lastSavedDsm) return
-        if (dsm.isEmpty()) {
-            OsnmaKeyStore.clearDsm(context, prefs)
+        val written = if (dsm.isEmpty()) {
+            OsnmaKeyStore.clearDsmIfEpoch(prefs, prefKeys, lastClearEpoch)
         } else {
-            OsnmaKeyStore.saveDsm(context, prefs, dsm)
+            OsnmaKeyStore.saveDsmIfEpoch(prefs, prefKeys, dsm, lastClearEpoch, utcMillis())
         }
-        lastSavedDsm = dsm
+        if (written) {
+            lastDsmSaveMillis = now
+            lastSavedDsm = dsm
+        }
     }
 
     /**
@@ -554,23 +655,23 @@ class OsnmaRepository @Inject constructor(
      * the next session can authenticate satellites sooner with tags from the first subframe
      */
     private fun saveNavData(e: OsnmaEngine, force: Boolean) {
-        val now = SystemClock.elapsedRealtime()
-        if (!force && lastNavDataSaveMillis != 0L &&
-            now - lastNavDataSaveMillis < KEY_SAVE_INTERVAL_MILLIS
-        ) {
+        if (hasExternalClear()) return
+        val now = elapsedRealtimeMillis()
+        val lastSave = lastNavDataSaveMillis
+        if (!force && lastSave != null && now - lastSave < KEY_SAVE_INTERVAL_MILLIS) {
             return
         }
-        lastNavDataSaveMillis = now
-        if (OsnmaKeyStore.isRevoked(context, prefs)) return
+        if (OsnmaKeyStore.isRevoked(prefs, prefKeys)) return
         val navData = e.exportNavData()
         if (navData == lastSavedNavData) return
-        // Update before editing prefs so clearing an empty snapshot doesn't trigger the
-        // external-removal path in prefListener
-        lastSavedNavData = navData
-        if (navData.isEmpty()) {
-            OsnmaKeyStore.clearNavData(context, prefs)
+        val written = if (navData.isEmpty()) {
+            OsnmaKeyStore.clearNavDataIfEpoch(prefs, prefKeys, lastClearEpoch)
         } else {
-            OsnmaKeyStore.saveNavData(context, prefs, navData)
+            OsnmaKeyStore.saveNavDataIfEpoch(prefs, prefKeys, navData, lastClearEpoch, utcMillis())
+        }
+        if (written) {
+            lastNavDataSaveMillis = now
+            lastSavedNavData = navData
         }
     }
 
@@ -619,7 +720,7 @@ class OsnmaRepository @Inject constructor(
         } catch (e: Exception) {
             null
         } ?: return null
-        return now - (SystemClock.elapsedRealtime() - elapsedMillis)
+        return now - (elapsedRealtimeMillis() - elapsedMillis)
     }
 
     /**
@@ -629,11 +730,11 @@ class OsnmaRepository @Inject constructor(
      */
     private fun networkTimeAt(elapsedMillis: Long): Long? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
-        val now = SystemClock.elapsedRealtime()
+        val now = elapsedRealtimeMillis()
         if (networkTimeCheckedAt == 0L || now - networkTimeCheckedAt >= NETWORK_TIME_CHECK_MILLIS) {
             networkTimeCheckedAt = now
             networkTimeOffset = try {
-                SystemClock.currentNetworkTimeClock().millis() - SystemClock.elapsedRealtime()
+                SystemClock.currentNetworkTimeClock().millis() - elapsedRealtimeMillis()
             } catch (e: DateTimeException) {
                 null
             }
@@ -642,17 +743,18 @@ class OsnmaRepository @Inject constructor(
     }
 
     private fun newEngine(): OsnmaEngine {
-        val keys = OsnmaKeyStore.publicKeys(context, prefs)
+        val nowUtc = utcMillis()
+        val keys = OsnmaKeyStore.publicKeys(prefs, prefKeys)
         engineKeys = keys.map { it.fingerprint() }.toSet()
-        val storedDsm = OsnmaKeyStore.dsm(context, prefs)
+        val storedDsm = OsnmaKeyStore.dsm(prefs, prefKeys, nowUtc)
         lastSavedDsm = storedDsm ?: ""
-        val storedNavData = OsnmaKeyStore.navData(context, prefs)
+        val storedNavData = OsnmaKeyStore.navData(prefs, prefKeys, nowUtc)
         lastSavedNavData = storedNavData ?: ""
         return OsnmaEngine(
-            merkleRoot = OsnmaKeyStore.merkleRoot(context, prefs),
+            merkleRoot = OsnmaKeyStore.merkleRoot(prefs, prefKeys),
             initialKeys = keys,
             listener = listener,
-            storedKey = OsnmaKeyStore.teslaKey(context, prefs),
+            storedKey = OsnmaKeyStore.teslaKey(prefs, prefKeys),
             storedDsm = storedDsm,
             storedNavData = storedNavData,
             builtInKroots = GalileoKeys.builtInKroots(),
@@ -665,8 +767,16 @@ class OsnmaRepository @Inject constructor(
 
     private fun applyStoredKeys() {
         val e = engine ?: return
-        val root = OsnmaKeyStore.merkleRoot(context, prefs)
-        val keys = OsnmaKeyStore.publicKeys(context, prefs)
+        if (e.status().alertMessage) {
+            // Keep the Alert Message status and event log visible while keys remain revoked;
+            // once new key material is imported, start a fresh engine so it takes effect.
+            if (!OsnmaKeyStore.isRevoked(prefs, prefKeys)) {
+                resetEngine(saveCurrentState = false)
+            }
+            return
+        }
+        val root = OsnmaKeyStore.merkleRoot(prefs, prefKeys)
+        val keys = OsnmaKeyStore.publicKeys(prefs, prefKeys)
         val fingerprints = keys.map { it.fingerprint() }.toSet()
         if (root == null || !fingerprints.containsAll(engineKeys)) {
             // Keys were removed or revoked: start over without them. Pages keep coming, so the
@@ -683,17 +793,19 @@ class OsnmaRepository @Inject constructor(
     private val estimator = OsnmaEstimator()
 
     private fun resetEngine(saveCurrentState: Boolean = true) {
-        if (saveCurrentState) {
+        if (saveCurrentState && !hasExternalClear()) {
             engine?.let {
                 saveDsm(it, force = true)
                 saveNavData(it, force = true)
             }
         }
         engine = null
+        alertTriggered = false
+        lastKeySaveMillis = null
         lastSavedDsm = null
-        lastDsmSaveMillis = 0L
+        lastDsmSaveMillis = null
         lastSavedNavData = null
-        lastNavDataSaveMillis = 0L
+        lastNavDataSaveMillis = null
         estimator.reset()
         timeTracker.reset()
         assembler.reset()
@@ -712,8 +824,9 @@ class OsnmaRepository @Inject constructor(
     }
 
     private fun publish(force: Boolean) {
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastPublishMillis < PUBLISH_INTERVAL_MILLIS) return
+        val now = elapsedRealtimeMillis()
+        val lastPublish = lastPublishMillis
+        if (!force && lastPublish != null && now - lastPublish < PUBLISH_INTERVAL_MILLIS) return
         lastPublishMillis = now
         val status = engine?.status()
         checkKnownIssues(status)
@@ -722,7 +835,7 @@ class OsnmaRepository @Inject constructor(
             status = status,
             inavPagesReceived = inavPages,
             trustingPlatformParity = trustPlatformParity,
-            keysRevoked = OsnmaKeyStore.isRevoked(context, prefs),
+            keysRevoked = OsnmaKeyStore.isRevoked(prefs, prefKeys),
             clockOffsetSeconds = clockOffsetSeconds,
             timeSource = timeSource,
             pagesStalled = pagesStalled(),
@@ -771,7 +884,7 @@ class OsnmaRepository @Inject constructor(
         val updated = knownIssuesHistory.record(knownIssueResults)
         if (updated != knownIssuesHistory) {
             knownIssuesHistory = updated
-            KnownIssuesStore.save(observationPrefs, updated)
+            observationPrefs?.let { KnownIssuesStore.save(it, updated) }
         }
     }
 

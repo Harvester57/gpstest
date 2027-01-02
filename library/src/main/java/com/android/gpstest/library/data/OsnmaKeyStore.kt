@@ -32,6 +32,9 @@ import com.android.gpstest.library.osnma.StoredTeslaKey
  */
 object OsnmaKeyStore {
 
+    /** Serializes multi-step preference mutations and epoch-guarded writes across threads */
+    private val lock = Any()
+
     /** Preference keys used by [OsnmaKeyStore], passed directly in pure-JVM unit tests */
     internal data class PrefKeys(
         val merkleRoot: String,
@@ -39,7 +42,8 @@ object OsnmaKeyStore {
         val publicKeys: String,
         val teslaKey: String,
         val dsm: String,
-        val navData: String
+        val navData: String,
+        val clearEpoch: String
     ) {
         companion object {
             fun from(context: Context): PrefKeys = PrefKeys(
@@ -48,7 +52,8 @@ object OsnmaKeyStore {
                 publicKeys = context.getString(R.string.pref_key_osnma_public_keys),
                 teslaKey = context.getString(R.string.pref_key_osnma_tesla_key),
                 dsm = context.getString(R.string.pref_key_osnma_dsm),
-                navData = context.getString(R.string.pref_key_osnma_nav_data)
+                navData = context.getString(R.string.pref_key_osnma_nav_data),
+                clearEpoch = context.getString(R.string.pref_key_osnma_clear_epoch)
             )
         }
     }
@@ -63,39 +68,40 @@ object OsnmaKeyStore {
      * The Merkle tree root in use: an imported one, or the built-in one. Null if an OSNMA Alert
      * Message revoked it.
      */
-    fun merkleRoot(context: Context, prefs: SharedPreferences): ByteArray? {
-        val imported = prefs.getString(context.getString(R.string.pref_key_osnma_merkle_root), null)
+    fun merkleRoot(context: Context, prefs: SharedPreferences): ByteArray? =
+        merkleRoot(prefs, PrefKeys.from(context))
+
+    internal fun merkleRoot(prefs: SharedPreferences, keys: PrefKeys): ByteArray? {
+        val imported = prefs.getString(keys.merkleRoot, null)
         val root = imported ?: GALILEO_MERKLE_ROOT
-        val revoked = prefs.getString(
-            context.getString(R.string.pref_key_osnma_revoked_merkle_root),
-            null
-        )
+        val revoked = prefs.getString(keys.revokedMerkleRoot, null)
         return if (root == revoked) null else hexToBytes(root)
     }
 
     /** True after an OSNMA Alert Message, until new key material is imported */
     fun isRevoked(context: Context, prefs: SharedPreferences): Boolean =
-        merkleRoot(context, prefs) == null &&
-                prefs.getStringSet(context.getString(R.string.pref_key_osnma_public_keys), null)
-                        .isNullOrEmpty()
+        isRevoked(prefs, PrefKeys.from(context))
+
+    internal fun isRevoked(prefs: SharedPreferences, keys: PrefKeys): Boolean =
+        merkleRoot(prefs, keys) == null &&
+                prefs.getStringSet(keys.publicKeys, null).isNullOrEmpty()
 
     /**
      * Public keys to use: the ones stored (received from the signal or imported), plus the
      * built-in ones that the Merkle tree root in use authenticates
      */
-    fun publicKeys(context: Context, prefs: SharedPreferences): List<OsnmaPublicKey> {
-        val stored = storedPublicKeys(context, prefs)
-        val builtIn = merkleRoot(context, prefs)?.let { GalileoKeys.builtInKeys(it) } ?: emptyList()
+    fun publicKeys(context: Context, prefs: SharedPreferences): List<OsnmaPublicKey> =
+        publicKeys(prefs, PrefKeys.from(context))
+
+    internal fun publicKeys(prefs: SharedPreferences, keys: PrefKeys): List<OsnmaPublicKey> {
+        val stored = storedPublicKeys(prefs, keys)
+        val builtIn = merkleRoot(prefs, keys)?.let { GalileoKeys.builtInKeys(it) } ?: emptyList()
         val storedPkids = stored.map { it.pkid }.toSet()
         return (stored + builtIn.filter { it.pkid !in storedPkids }).sortedBy { it.pkid }
     }
 
-    private fun storedPublicKeys(context: Context, prefs: SharedPreferences): List<OsnmaPublicKey> {
-        val stored = prefs.getStringSet(
-            context.getString(R.string.pref_key_osnma_public_keys),
-            emptySet()
-        )
-            ?: emptySet()
+    private fun storedPublicKeys(prefs: SharedPreferences, keys: PrefKeys): List<OsnmaPublicKey> {
+        val stored = prefs.getStringSet(keys.publicKeys, emptySet()) ?: emptySet()
         return stored.mapNotNull { entry ->
             val parts = entry.split('|')
             if (parts.size != 3) return@mapNotNull null
@@ -106,8 +112,28 @@ object OsnmaKeyStore {
         }.sortedBy { it.pkid }
     }
 
-    fun savePublicKey(context: Context, prefs: SharedPreferences, key: OsnmaPublicKey) {
-        val prefKey = context.getString(R.string.pref_key_osnma_public_keys)
+    fun savePublicKey(context: Context, prefs: SharedPreferences, key: OsnmaPublicKey) =
+        savePublicKey(prefs, PrefKeys.from(context), key)
+
+    internal fun savePublicKey(prefs: SharedPreferences, keys: PrefKeys, key: OsnmaPublicKey) {
+        synchronized(lock) {
+            savePublicKeyLocked(prefs, keys, key)
+        }
+    }
+
+    internal fun savePublicKeyIfEpoch(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        key: OsnmaPublicKey,
+        expectedEpoch: Long
+    ): Boolean = synchronized(lock) {
+        if (clearEpoch(prefs, keys) != expectedEpoch || isRevoked(prefs, keys)) return false
+        savePublicKeyLocked(prefs, keys, key)
+        true
+    }
+
+    private fun savePublicKeyLocked(prefs: SharedPreferences, keys: PrefKeys, key: OsnmaPublicKey) {
+        val prefKey = keys.publicKeys
         val existing = prefs.getStringSet(prefKey, emptySet())?.toMutableSet() ?: mutableSetOf()
         // One key per PKID, and only keep the two most recent PKIDs (current and next)
         existing.removeAll { it.substringBefore('|') == key.pkid.toString() }
@@ -128,22 +154,31 @@ object OsnmaKeyStore {
         prefs: SharedPreferences,
         content: ByteArray,
         fileName: String?
+    ): ImportedKeyMaterial = import(prefs, PrefKeys.from(context), content, fileName)
+
+    internal fun import(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        content: ByteArray,
+        fileName: String?
     ): ImportedKeyMaterial {
         val material = OsnmaKeyFiles.parse(content, fileName)
         if (material.merkleRoot == null && material.publicKeys.isEmpty()) {
             throw OsnmaKeyFiles.ImportException("No OSNMA key material found")
         }
-        material.merkleRoot?.let {
-            val hex = bytesToHex(it)
-            val editor = prefs.edit()
-            if (hex == GALILEO_MERKLE_ROOT) {
-                editor.remove(context.getString(R.string.pref_key_osnma_merkle_root))
-            } else {
-                editor.putString(context.getString(R.string.pref_key_osnma_merkle_root), hex)
+        synchronized(lock) {
+            material.merkleRoot?.let {
+                val hex = bytesToHex(it)
+                val editor = prefs.edit()
+                if (hex == GALILEO_MERKLE_ROOT) {
+                    editor.remove(keys.merkleRoot)
+                } else {
+                    editor.putString(keys.merkleRoot, hex)
+                }
+                editor.apply()
             }
-            editor.apply()
+            material.publicKeys.forEach { savePublicKeyLocked(prefs, keys, it) }
         }
-        material.publicKeys.forEach { savePublicKey(context, prefs, it) }
         return material
     }
 
@@ -159,29 +194,66 @@ object OsnmaKeyStore {
         revokeAll(prefs, PrefKeys.from(context))
 
     internal fun revokeAll(prefs: SharedPreferences, keys: PrefKeys) {
-        val current = prefs.getString(keys.merkleRoot, null) ?: GALILEO_MERKLE_ROOT
-        prefs.edit()
-            .putString(keys.revokedMerkleRoot, current)
-            .remove(keys.publicKeys)
-            .remove(keys.teslaKey)
-            .remove(keys.dsm)
-            .remove(keys.navData)
-            .apply()
+        synchronized(lock) {
+            val current = prefs.getString(keys.merkleRoot, null) ?: GALILEO_MERKLE_ROOT
+            prefs.edit()
+                .putString(keys.revokedMerkleRoot, current)
+                .remove(keys.publicKeys)
+                .remove(keys.teslaKey)
+                .remove(keys.dsm)
+                .remove(keys.navData)
+                .apply()
+        }
     }
 
     /** The last verified TESLA key, for a warm start, or null */
     fun teslaKey(context: Context, prefs: SharedPreferences): StoredTeslaKey? =
-        prefs.getString(context.getString(R.string.pref_key_osnma_tesla_key), null)
-            ?.let { StoredTeslaKey.decode(it) }
+        teslaKey(prefs, PrefKeys.from(context))
 
-    fun saveTeslaKey(context: Context, prefs: SharedPreferences, key: StoredTeslaKey) {
-        prefs.edit()
-            .putString(context.getString(R.string.pref_key_osnma_tesla_key), key.encode())
-            .apply()
+    internal fun teslaKey(prefs: SharedPreferences, keys: PrefKeys): StoredTeslaKey? =
+        prefs.getString(keys.teslaKey, null)?.let { StoredTeslaKey.decode(it) }
+
+    fun saveTeslaKey(context: Context, prefs: SharedPreferences, key: StoredTeslaKey) =
+        saveTeslaKey(prefs, PrefKeys.from(context), key)
+
+    internal fun saveTeslaKey(prefs: SharedPreferences, keys: PrefKeys, key: StoredTeslaKey) {
+        synchronized(lock) {
+            prefs.edit()
+                .putString(keys.teslaKey, key.encode())
+                .apply()
+        }
     }
 
-    fun clearTeslaKey(context: Context, prefs: SharedPreferences) {
-        prefs.edit().remove(context.getString(R.string.pref_key_osnma_tesla_key)).apply()
+    internal fun saveTeslaKeyIfEpoch(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        key: StoredTeslaKey,
+        expectedEpoch: Long
+    ): Boolean = synchronized(lock) {
+        if (clearEpoch(prefs, keys) != expectedEpoch || isRevoked(prefs, keys)) return false
+        prefs.edit()
+            .putString(keys.teslaKey, key.encode())
+            .apply()
+        true
+    }
+
+    fun clearTeslaKey(context: Context, prefs: SharedPreferences) =
+        clearTeslaKey(prefs, PrefKeys.from(context))
+
+    internal fun clearTeslaKey(prefs: SharedPreferences, keys: PrefKeys) {
+        synchronized(lock) {
+            prefs.edit().remove(keys.teslaKey).apply()
+        }
+    }
+
+    internal fun clearTeslaKeyIfEpoch(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        expectedEpoch: Long
+    ): Boolean = synchronized(lock) {
+        if (clearEpoch(prefs, keys) != expectedEpoch) return false
+        prefs.edit().remove(keys.teslaKey).apply()
+        true
     }
 
     /**
@@ -193,35 +265,75 @@ object OsnmaKeyStore {
         context: Context,
         prefs: SharedPreferences,
         nowUtcMillis: Long = System.currentTimeMillis()
-    ): String? {
-        val saved = prefs.getString(context.getString(R.string.pref_key_osnma_dsm), null)
-            ?: return null
-        val savedAt = saved.substringBefore('|').toLongOrNull() ?: return null
-        if (nowUtcMillis - savedAt !in 0..MAX_DSM_AGE_MILLIS) return null
-        return saved.substringAfter('|').takeIf { it.isNotEmpty() }
-    }
+    ): String? = dsm(prefs, PrefKeys.from(context), nowUtcMillis)
+
+    internal fun dsm(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ): String? = readTimestamped(prefs, keys.dsm, MAX_DSM_AGE_MILLIS, nowUtcMillis)
 
     fun saveDsm(
         context: Context,
         prefs: SharedPreferences,
         dsm: String,
         nowUtcMillis: Long = System.currentTimeMillis()
+    ) = saveDsm(prefs, PrefKeys.from(context), dsm, nowUtcMillis)
+
+    internal fun saveDsm(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        dsm: String,
+        nowUtcMillis: Long = System.currentTimeMillis()
     ) {
-        if (dsm.isEmpty()) {
-            clearDsm(context, prefs)
-            return
+        synchronized(lock) {
+            if (dsm.isEmpty()) {
+                prefs.edit().remove(keys.dsm).apply()
+                return
+            }
+            prefs.edit()
+                .putString(keys.dsm, "$nowUtcMillis|$dsm")
+                .apply()
         }
-        prefs.edit()
-            .putString(context.getString(R.string.pref_key_osnma_dsm), "$nowUtcMillis|$dsm")
-            .apply()
     }
 
-    fun clearDsm(context: Context, prefs: SharedPreferences) {
-        prefs.edit().remove(context.getString(R.string.pref_key_osnma_dsm)).apply()
+    internal fun saveDsmIfEpoch(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        dsm: String,
+        expectedEpoch: Long,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ): Boolean = synchronized(lock) {
+        if (clearEpoch(prefs, keys) != expectedEpoch || isRevoked(prefs, keys)) return false
+        if (dsm.isEmpty()) {
+            prefs.edit().remove(keys.dsm).apply()
+        } else {
+            prefs.edit().putString(keys.dsm, "$nowUtcMillis|$dsm").apply()
+        }
+        true
+    }
+
+    fun clearDsm(context: Context, prefs: SharedPreferences) =
+        clearDsm(prefs, PrefKeys.from(context))
+
+    internal fun clearDsm(prefs: SharedPreferences, keys: PrefKeys) {
+        synchronized(lock) {
+            prefs.edit().remove(keys.dsm).apply()
+        }
+    }
+
+    internal fun clearDsmIfEpoch(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        expectedEpoch: Long
+    ): Boolean = synchronized(lock) {
+        if (clearEpoch(prefs, keys) != expectedEpoch) return false
+        prefs.edit().remove(keys.dsm).apply()
+        true
     }
 
     /** The TESLA root key is renewed rarely, but old pieces are of little use after a few days */
-    private const val MAX_DSM_AGE_MILLIS = 3 * 24 * 3600 * 1000L
+    internal const val MAX_DSM_AGE_MILLIS = 3 * 24 * 3600 * 1000L
 
     /**
      * Complete Galileo CED navigation data (word types 1 to 5) collected in an earlier session,
@@ -237,18 +349,15 @@ object OsnmaKeyStore {
 
     internal fun navData(
         prefs: SharedPreferences,
+        keys: PrefKeys,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ): String? = navData(prefs, keys.navData, nowUtcMillis)
+
+    internal fun navData(
+        prefs: SharedPreferences,
         prefKey: String,
         nowUtcMillis: Long = System.currentTimeMillis()
-    ): String? {
-        val saved = prefs.getString(prefKey, null) ?: return null
-        val sep = saved.indexOf('|')
-        if (sep <= 0) return null
-        val savedAt = saved.substring(0, sep).toLongOrNull() ?: return null
-        if (nowUtcMillis < savedAt) return null
-        val age = nowUtcMillis - savedAt
-        if (age !in 0..MAX_NAV_DATA_AGE_MILLIS) return null
-        return saved.substring(sep + 1).takeIf { it.isNotEmpty() }
-    }
+    ): String? = readTimestamped(prefs, prefKey, MAX_NAV_DATA_AGE_MILLIS, nowUtcMillis)
 
     fun saveNavData(
         context: Context,
@@ -264,41 +373,104 @@ object OsnmaKeyStore {
 
     internal fun saveNavData(
         prefs: SharedPreferences,
+        keys: PrefKeys,
+        data: String,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ) = saveNavData(prefs, keys.navData, data, nowUtcMillis)
+
+    internal fun saveNavData(
+        prefs: SharedPreferences,
         prefKey: String,
         data: String,
         nowUtcMillis: Long = System.currentTimeMillis()
     ) {
-        if (data.isEmpty()) {
-            clearNavData(prefs, prefKey)
-            return
+        synchronized(lock) {
+            if (data.isEmpty()) {
+                prefs.edit().remove(prefKey).apply()
+                return
+            }
+            prefs.edit()
+                .putString(prefKey, "$nowUtcMillis|$data")
+                .apply()
         }
-        prefs.edit()
-            .putString(prefKey, "$nowUtcMillis|$data")
-            .apply()
+    }
+
+    internal fun saveNavDataIfEpoch(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        data: String,
+        expectedEpoch: Long,
+        nowUtcMillis: Long = System.currentTimeMillis()
+    ): Boolean = synchronized(lock) {
+        if (clearEpoch(prefs, keys) != expectedEpoch || isRevoked(prefs, keys)) return false
+        if (data.isEmpty()) {
+            prefs.edit().remove(keys.navData).apply()
+        } else {
+            prefs.edit().putString(keys.navData, "$nowUtcMillis|$data").apply()
+        }
+        true
     }
 
     fun clearNavData(context: Context, prefs: SharedPreferences) =
         clearNavData(prefs, context.getString(R.string.pref_key_osnma_nav_data))
 
+    internal fun clearNavData(prefs: SharedPreferences, keys: PrefKeys) =
+        clearNavData(prefs, keys.navData)
+
     internal fun clearNavData(prefs: SharedPreferences, prefKey: String) {
-        prefs.edit().remove(prefKey).apply()
+        synchronized(lock) {
+            prefs.edit().remove(prefKey).apply()
+        }
+    }
+
+    internal fun clearNavDataIfEpoch(
+        prefs: SharedPreferences,
+        keys: PrefKeys,
+        expectedEpoch: Long
+    ): Boolean = synchronized(lock) {
+        if (clearEpoch(prefs, keys) != expectedEpoch) return false
+        prefs.edit().remove(keys.navData).apply()
+        true
     }
 
     /** Saved Galileo ephemeris, clock and health blocks expire after 4 hours */
     internal const val MAX_NAV_DATA_AGE_MILLIS = 4 * 3600 * 1000L
+
+    /** Monotonic counter incremented on every user-initiated [clear] */
+    internal fun clearEpoch(prefs: SharedPreferences, keys: PrefKeys): Long =
+        prefs.getLong(keys.clearEpoch, 0L)
 
     /** Forgets all stored keys, the imported Merkle tree root, DSM parts and navigation data */
     fun clear(context: Context, prefs: SharedPreferences) =
         clear(prefs, PrefKeys.from(context))
 
     internal fun clear(prefs: SharedPreferences, keys: PrefKeys) {
-        prefs.edit()
-            .remove(keys.publicKeys)
-            .remove(keys.merkleRoot)
-            .remove(keys.teslaKey)
-            .remove(keys.dsm)
-            .remove(keys.navData)
-            .apply()
+        synchronized(lock) {
+            val nextEpoch = prefs.getLong(keys.clearEpoch, 0L) + 1L
+            prefs.edit()
+                .remove(keys.publicKeys)
+                .remove(keys.merkleRoot)
+                .remove(keys.teslaKey)
+                .remove(keys.dsm)
+                .remove(keys.navData)
+                .putLong(keys.clearEpoch, nextEpoch)
+                .apply()
+        }
+    }
+
+    private fun readTimestamped(
+        prefs: SharedPreferences,
+        prefKey: String,
+        maxAgeMillis: Long,
+        nowUtcMillis: Long
+    ): String? {
+        val saved = prefs.getString(prefKey, null) ?: return null
+        val sep = saved.indexOf('|')
+        if (sep <= 0) return null
+        val savedAt = saved.substring(0, sep).toLongOrNull() ?: return null
+        if (nowUtcMillis < savedAt) return null
+        if (nowUtcMillis - savedAt !in 0..maxAgeMillis) return null
+        return saved.substring(sep + 1).takeIf { it.isNotEmpty() }
     }
 
     private fun hexToBytes(hex: String): ByteArray =

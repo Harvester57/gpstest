@@ -662,7 +662,10 @@ internal class StoredCed(
     val iod: Int,
     val bits: ByteArray,
     var lastVerifiedNavGst: Gst? = null
-)
+) {
+    val effectiveSubframe: Gst
+        get() = maxOf(lastSubframe, lastVerifiedNavGst ?: lastSubframe)
+}
 
 /**
  * Stores the I/NAV words received from each satellite, by subframe, so that the navigation data
@@ -697,21 +700,47 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
         val type = Bits.readInt(word, 0, 6)
         if (type !in STORED_TYPES) return
         val list = words.getOrPut(svn) { HashMap() }.getOrPut(type) { ArrayDeque() }
+        val entry = Entry(gstSubframe, word.copyOf())
         val last = list.lastOrNull()
-        if (last != null && last.subframe == gstSubframe) {
-            list.removeLast()
+        when {
+            last == null || gstSubframe > last.subframe -> list.addLast(entry)
+            gstSubframe == last.subframe -> list[list.lastIndex] = entry
+            else -> {
+                val oldestSeconds = last.subframe.totalSeconds -
+                    depthSubframes.toLong() * Gst.SECS_PER_SUBFRAME
+                if (gstSubframe.totalSeconds < oldestSeconds) return
+                var idx = list.size - 1
+                while (idx > 0 && list[idx - 1].subframe > gstSubframe) {
+                    idx--
+                }
+                if (idx > 0 && list[idx - 1].subframe == gstSubframe) {
+                    list[idx - 1] = entry
+                } else {
+                    list.add(idx, entry)
+                }
+            }
         }
-        list.addLast(Entry(gstSubframe, word.copyOf()))
-        val oldest = gstSubframe.addSubframes(-depthSubframes)
-        while (list.isNotEmpty() && list.first().subframe < oldest) list.removeFirst()
+        val oldestSeconds = list.last().subframe.totalSeconds -
+            depthSubframes.toLong() * Gst.SECS_PER_SUBFRAME
+        while (list.isNotEmpty() && list.first().subframe.totalSeconds < oldestSeconds) {
+            list.removeFirst()
+        }
 
         if (type in 1..5) {
+            val newest = list.last()
+            val part = CED_PARTS[type - 1]
             val stored = storedCandidates[svn]
-            if (stored != null) {
-                val part = CED_PARTS[type - 1]
-                if (!Bits.equal(word, part.from, stored.bits, part.to, part.length)) {
-                    storedCandidates.remove(svn)
-                }
+            if (stored != null &&
+                !Bits.equal(newest.word, part.from, stored.bits, part.to, part.length)
+            ) {
+                storedCandidates.remove(svn)
+            }
+            val live = liveCompleteCed[svn]
+            if (live != null &&
+                newest.subframe >= live.lastSubframe &&
+                !Bits.equal(newest.word, part.from, live.bits, part.to, part.length)
+            ) {
+                liveCompleteCed.remove(svn)
             }
             captureLiveCompleteCed(svn)
         }
@@ -732,17 +761,23 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
             return
         }
         val entries = arrayOf(e1, e2, e3, e4, e5)
-        var lastSf = e1.subframe
+        var minSf = e1.subframe
+        var maxSf = e1.subframe
+        for (i in 1 until entries.size) {
+            val sf = entries[i].subframe
+            if (sf < minSf) minSf = sf
+            if (sf > maxSf) maxSf = sf
+        }
+        if (maxSf.subframesSince(minSf) > depthSubframes) return
         val out = ByteArray(CED_BYTES)
         for (i in CED_PARTS.indices) {
             val part = CED_PARTS[i]
             val entry = entries[i]
             Bits.copy(entry.word, part.from, out, part.to, part.length)
-            if (entry.subframe > lastSf) lastSf = entry.subframe
         }
         val existing = liveCompleteCed[svn]
-        if (existing == null || lastSf >= existing.lastSubframe) {
-            liveCompleteCed[svn] = StoredCed(svn, lastSf, iod, out)
+        if (existing == null || minSf >= existing.lastSubframe) {
+            liveCompleteCed[svn] = StoredCed(svn, minSf, iod, out)
         }
     }
 
@@ -785,11 +820,7 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
             val live = liveCompleteCed[svn]
             val fromLive = live != null
             val cand = live ?: storedCandidates[svn] ?: continue
-            val exportSf = if (fromLive) {
-                cand.lastSubframe
-            } else {
-                maxOf(cand.lastSubframe, cand.lastVerifiedNavGst ?: cand.lastSubframe)
-            }
+            val exportSf = if (fromLive) cand.lastSubframe else cand.effectiveSubframe
             if (latestSubframe != null) {
                 val age = latestSubframe.totalSeconds - exportSf.totalSeconds
                 if (age !in 0..MAX_STORED_AGE_SECONDS) continue
@@ -801,7 +832,10 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
 
     /** Restores CED candidates saved with [exportNavData]; any malformed input is discarded */
     fun importStoredNavData(text: String) {
-        if (text.isBlank()) return
+        if (text.isBlank()) {
+            storedCandidates.clear()
+            return
+        }
         val parsed = HashMap<Int, StoredCed>()
         try {
             for (part in text.split(';')) {
@@ -812,11 +846,12 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
                 require(header.count { it == '@' } == 1)
                 val svn = header.substringBefore('@').toInt()
                 require(svn in 1..36)
+                require(svn !in parsed)
                 val gstParts = header.substringAfter('@').split('.')
                 require(gstParts.size == 2)
                 val wn = gstParts[0].toInt()
                 val tow = gstParts[1].toInt()
-                require(wn >= 0 && tow in 0 until Gst.SECS_IN_WEEK && tow % 30 == 0)
+                require(wn in 0..4095 && tow in 0 until Gst.SECS_IN_WEEK && tow % 30 == 0)
                 val iod = fields[1].toInt()
                 require(iod in 0..1023)
                 val hex = fields[2]
@@ -843,7 +878,7 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
         val it = storedCandidates.values.iterator()
         while (it.hasNext()) {
             val entry = it.next()
-            val age = sessionStartSubframe.totalSeconds - entry.lastSubframe.totalSeconds
+            val age = sessionStartSubframe.totalSeconds - entry.effectiveSubframe.totalSeconds
             if (age !in 0..MAX_STORED_AGE_SECONDS) {
                 it.remove()
             }
@@ -865,7 +900,7 @@ internal class NavDataStore(private val depthSubframes: Int = 30) {
     }
 
     fun rejectStoredCandidate(svn: Int, candidate: StoredCed, gstTag: Gst) {
-        val stale = candidate.lastSubframe < gstTag
+        val stale = candidate.effectiveSubframe < gstTag
         if (stale && storedCandidates[svn] === candidate) {
             storedCandidates.remove(svn)
         }

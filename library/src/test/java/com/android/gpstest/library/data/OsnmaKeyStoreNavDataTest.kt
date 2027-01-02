@@ -33,8 +33,11 @@ class OsnmaKeyStoreNavDataTest {
         publicKeys = "osnma_public_keys",
         teslaKey = "osnma_tesla_key",
         dsm = "osnma_dsm",
-        navData = "osnma_nav_data"
+        navData = "osnma_nav_data",
+        clearEpoch = "osnma_clear_epoch"
     )
+
+    private val sampleDsm = "0:0=1/" + "AA".repeat(13)
 
     private val sampleNavData =
         "11@1251.277200:42:" + "AA".repeat(68) + "A8" +
@@ -171,9 +174,72 @@ class OsnmaKeyStoreNavDataTest {
     }
 
     @Test
-    fun clear_removesNavDataAlongWithOtherKeys() {
+    fun dsm_expiryOverflowSafety_andMalformedInputs() {
+        assertEquals(3 * 24 * 3600 * 1000L, OsnmaKeyStore.MAX_DSM_AGE_MILLIS)
+
+        val prefs = FakeSharedPreferences()
+        val savedAt = 1_700_000_000_000L
+        OsnmaKeyStore.saveDsm(prefs, keys, sampleDsm, savedAt)
+
+        // Exact lower and upper inclusive boundaries
+        assertEquals(sampleDsm, OsnmaKeyStore.dsm(prefs, keys, savedAt))
+        assertEquals(
+            sampleDsm,
+            OsnmaKeyStore.dsm(prefs, keys, savedAt + OsnmaKeyStore.MAX_DSM_AGE_MILLIS)
+        )
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, savedAt + OsnmaKeyStore.MAX_DSM_AGE_MILLIS + 1L))
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, savedAt - 1L))
+
+        // Overflow-safe extreme timestamps (shared readTimestamped parser)
+        OsnmaKeyStore.saveDsm(prefs, keys, sampleDsm, Long.MIN_VALUE)
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, 0L))
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, Long.MAX_VALUE))
+        assertEquals(sampleDsm, OsnmaKeyStore.dsm(prefs, keys, Long.MIN_VALUE))
+        assertEquals(
+            sampleDsm,
+            OsnmaKeyStore.dsm(prefs, keys, Long.MIN_VALUE + OsnmaKeyStore.MAX_DSM_AGE_MILLIS)
+        )
+        assertNull(
+            OsnmaKeyStore.dsm(prefs, keys, Long.MIN_VALUE + OsnmaKeyStore.MAX_DSM_AGE_MILLIS + 1L)
+        )
+
+        OsnmaKeyStore.saveDsm(prefs, keys, sampleDsm, -10_000L)
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, Long.MAX_VALUE))
+
+        OsnmaKeyStore.saveDsm(prefs, keys, sampleDsm, Long.MAX_VALUE)
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, Long.MIN_VALUE))
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, 0L))
+        assertEquals(sampleDsm, OsnmaKeyStore.dsm(prefs, keys, Long.MAX_VALUE))
+
+        val exact3d = Long.MAX_VALUE - OsnmaKeyStore.MAX_DSM_AGE_MILLIS
+        OsnmaKeyStore.saveDsm(prefs, keys, sampleDsm, exact3d)
+        assertEquals(sampleDsm, OsnmaKeyStore.dsm(prefs, keys, Long.MAX_VALUE))
+        OsnmaKeyStore.saveDsm(prefs, keys, sampleDsm, exact3d - 1L)
+        assertNull(OsnmaKeyStore.dsm(prefs, keys, Long.MAX_VALUE))
+
+        // Malformed stored DSM strings return null
+        val malformedValues = listOf(
+            "",
+            "no-separator",
+            "|$sampleDsm",
+            "not-a-timestamp|$sampleDsm",
+            "$savedAt|"
+        )
+        for (raw in malformedValues) {
+            prefs.edit().putString(keys.dsm, raw).apply()
+            assertNull(
+                "Expected null for malformed DSM value: '$raw'",
+                OsnmaKeyStore.dsm(prefs, keys, savedAt)
+            )
+        }
+    }
+
+    @Test
+    fun clear_removesNavDataAlongWithOtherKeys_andIncrementsClearEpochMonotonically() {
         val prefs = FakeSharedPreferences()
         val now = 1_700_000_000_000L
+        assertEquals(0L, OsnmaKeyStore.clearEpoch(prefs, keys))
+
         prefs.edit()
             .putString(keys.merkleRoot, "00".repeat(32))
             .putStringSet(keys.publicKeys, setOf("1|IMPORTED|" + "11".repeat(33)))
@@ -191,11 +257,17 @@ class OsnmaKeyStoreNavDataTest {
         assertFalse(prefs.contains(keys.dsm))
         assertFalse(prefs.contains(keys.navData))
         assertNull(OsnmaKeyStore.navData(prefs, keys.navData, now))
+        assertEquals(1L, prefs.getLong(keys.clearEpoch, 0L))
+        assertEquals(1L, OsnmaKeyStore.clearEpoch(prefs, keys))
         assertEquals("keep-me", prefs.getString("unrelated_pref", null))
+
+        // Repeated clear keeps incrementing monotonically even when keys are already absent
+        OsnmaKeyStore.clear(prefs, keys)
+        assertEquals(2L, prefs.getLong(keys.clearEpoch, 0L))
     }
 
     @Test
-    fun revokeAll_removesNavDataAndRecordsRevokedMerkleRoot() {
+    fun revokeAll_removesNavDataAndRecordsRevokedMerkleRoot_withoutIncrementingClearEpoch() {
         val now = 1_700_000_000_000L
 
         // Case 1: built-in Merkle root (no imported merkleRoot stored)
@@ -214,14 +286,19 @@ class OsnmaKeyStoreNavDataTest {
         assertFalse(builtInPrefs.contains(keys.dsm))
         assertFalse(builtInPrefs.contains(keys.navData))
         assertNull(OsnmaKeyStore.navData(builtInPrefs, keys.navData, now))
+        assertFalse(builtInPrefs.contains(keys.clearEpoch))
+        assertEquals(0L, OsnmaKeyStore.clearEpoch(builtInPrefs, keys))
         assertEquals(
             OsnmaKeyStore.GALILEO_MERKLE_ROOT,
             builtInPrefs.getString(keys.revokedMerkleRoot, null)
         )
 
-        // Case 2: imported custom Merkle root is kept and recorded as revoked
+        // Case 2: imported custom Merkle root is kept and recorded as revoked; prior clearEpoch
+        // remains untouched by revokeAll
         val customRoot = "AB".repeat(32)
         val importedPrefs = FakeSharedPreferences()
+        OsnmaKeyStore.clear(importedPrefs, keys)
+        assertEquals(1L, OsnmaKeyStore.clearEpoch(importedPrefs, keys))
         importedPrefs.edit()
             .putString(keys.merkleRoot, customRoot)
             .putStringSet(keys.publicKeys, setOf("1|IMPORTED|" + "33".repeat(33)))
@@ -237,12 +314,13 @@ class OsnmaKeyStoreNavDataTest {
         assertFalse(importedPrefs.contains(keys.dsm))
         assertFalse(importedPrefs.contains(keys.navData))
         assertNull(OsnmaKeyStore.navData(importedPrefs, keys.navData, now))
+        assertEquals(1L, OsnmaKeyStore.clearEpoch(importedPrefs, keys))
         assertEquals(customRoot, importedPrefs.getString(keys.merkleRoot, null))
         assertEquals(customRoot, importedPrefs.getString(keys.revokedMerkleRoot, null))
     }
 
     @Test
-    fun doNotTranslateXml_declaresNavDataPrefKey() {
+    fun doNotTranslateXml_declaresNavDataAndClearEpochPrefKeys() {
         val candidates = listOf(
             File("src/main/res/values", "do_not_translate.xml"),
             File("library/src/main/res/values", "do_not_translate.xml")
@@ -256,15 +334,43 @@ class OsnmaKeyStoreNavDataTest {
         factory.isNamespaceAware = false
         val doc = factory.newDocumentBuilder().parse(file)
         val nodes = doc.getElementsByTagName("string")
-        var value: String? = null
+        val values = HashMap<String, String>()
         for (i in 0 until nodes.length) {
             val el = nodes.item(i) as Element
-            if (el.getAttribute("name") == "pref_key_osnma_nav_data") {
-                value = el.textContent.trim()
-                break
-            }
+            values[el.getAttribute("name")] = el.textContent.trim()
         }
-        assertEquals("osnma_nav_data", value)
+        assertEquals("osnma_nav_data", values["pref_key_osnma_nav_data"])
+        assertEquals("osnma_clear_epoch", values["pref_key_osnma_clear_epoch"])
+    }
+
+    @Test
+    fun epochGuardedWrites_rejectStaleEpochAndRevokedState() {
+        val prefs = FakeSharedPreferences()
+        val now = 1_700_000_000_000L
+        val sampleDsm = "0:0=1/" + "00".repeat(13)
+
+        assertTrue(OsnmaKeyStore.saveNavDataIfEpoch(prefs, keys, sampleNavData, 0L, now))
+        assertTrue(OsnmaKeyStore.saveDsmIfEpoch(prefs, keys, sampleDsm, 0L, now))
+        assertEquals(sampleNavData, OsnmaKeyStore.navData(prefs, keys, now))
+        assertEquals(sampleDsm, OsnmaKeyStore.dsm(prefs, keys, now))
+
+        // After clear(), epoch advances to 1: stale epoch 0 writes must be dropped
+        OsnmaKeyStore.clear(prefs, keys)
+        assertFalse(OsnmaKeyStore.saveNavDataIfEpoch(prefs, keys, sampleNavData, 0L, now))
+        assertFalse(OsnmaKeyStore.saveDsmIfEpoch(prefs, keys, sampleDsm, 0L, now))
+        assertFalse(OsnmaKeyStore.clearNavDataIfEpoch(prefs, keys, 0L))
+        assertFalse(OsnmaKeyStore.clearDsmIfEpoch(prefs, keys, 0L))
+        assertFalse(OsnmaKeyStore.clearTeslaKeyIfEpoch(prefs, keys, 0L))
+        assertFalse(prefs.contains(keys.navData))
+        assertFalse(prefs.contains(keys.dsm))
+
+        // Matching epoch 1 writes succeed until revokeAll() revokes the store
+        assertTrue(OsnmaKeyStore.saveNavDataIfEpoch(prefs, keys, sampleNavData, 1L, now))
+        OsnmaKeyStore.revokeAll(prefs, keys)
+        assertFalse(OsnmaKeyStore.saveNavDataIfEpoch(prefs, keys, sampleNavData, 1L, now))
+        assertFalse(OsnmaKeyStore.saveDsmIfEpoch(prefs, keys, sampleDsm, 1L, now))
+        assertFalse(prefs.contains(keys.navData))
+        assertFalse(prefs.contains(keys.dsm))
     }
 
     private class FakeSharedPreferences : SharedPreferences {

@@ -15,6 +15,9 @@
  */
 package com.android.gpstest.library.osnma
 
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.interfaces.ECPublicKey
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -314,22 +317,21 @@ class OsnmaStoredNavDataTest {
                 ttfaf = currentTotal - startTotal
             }
             for (sat in authSats) {
-                if (engine.cedAuthenticatedFromStored(sat.svn)) sawFromStored = true
-                if (engine.cedAuthenticatedFromLive(sat.svn)) sawFromLive = true
+                if (engine.hasStoredCedAuth(sat.svn)) sawFromStored = true
+                if (engine.hasLiveCedAuth(sat.svn)) sawFromLive = true
             }
             val unverifiedSats = authSats.filter { sat ->
                 val gst = sat.cedAuthGst ?: return@filter false
                 (sat.svn to gst) !in checkedAuth
             }
             if (unverifiedSats.isNotEmpty()) {
-                val exported = parseExportedNavData(engine.exportNavData())
                 for (sat in unverifiedSats) {
                     val authGst = sat.cedAuthGst ?: continue
                     checkedAuth.add(sat.svn to authGst)
-                    val entry = exported[sat.svn]
+                    val authBits = engine.authenticatedCedBits(sat.svn)
                     val authNavSf = authGst.subframe().addSubframes(-1)
-                    val ok = entry != null &&
-                        matchesBroadcastTruth(sat.svn, authNavSf, entry.bits, broadcastTruth)
+                    val ok = authBits != null &&
+                        matchesBroadcastTruth(sat.svn, authNavSf, authBits, broadcastTruth)
                     if (!ok) wrongBlocks++
                 }
             }
@@ -579,10 +581,10 @@ class OsnmaStoredNavDataTest {
             corruptStatus.authenticatedSatellites.map { it.svn }
         )
         for (sat in plainStatus.authenticatedSatellites) {
-            assertTrue(plainEngine.cedAuthenticatedFromLive(sat.svn))
-            assertFalse(plainEngine.cedAuthenticatedFromStored(sat.svn))
-            assertTrue(corruptEngine.cedAuthenticatedFromLive(sat.svn))
-            assertFalse(corruptEngine.cedAuthenticatedFromStored(sat.svn))
+            assertTrue(plainEngine.hasLiveCedAuth(sat.svn))
+            assertFalse(plainEngine.hasStoredCedAuth(sat.svn))
+            assertTrue(corruptEngine.hasLiveCedAuth(sat.svn))
+            assertFalse(corruptEngine.hasStoredCedAuth(sat.svn))
         }
         assertEquals(plainEngine.statistics.tagsOk, corruptEngine.statistics.tagsOk)
         assertEquals(plainEngine.statistics.tagsOkAdkd0, corruptEngine.statistics.tagsOkAdkd0)
@@ -781,8 +783,8 @@ class OsnmaStoredNavDataTest {
         assertEquals(liveNonCed.gst, targetAfterOnePage.lastPageGst)
         assertTrue(targetAfterOnePage.cedCurrent)
         assertTrue(targetAfterOnePage.cedAuthenticated)
-        assertTrue(engineOnly.cedAuthenticatedFromStored(targetSvn))
-        assertFalse(engineOnly.cedAuthenticatedFromLive(targetSvn))
+        assertTrue(engineOnly.hasStoredCedAuth(targetSvn))
+        assertFalse(engineOnly.hasLiveCedAuth(targetSvn))
         assertTrue(targetSvn in statusAfterOnePage.authenticatedSatellites.map { it.svn })
         assertEquals(OsnmaMark.AUTHENTICATED, statusAfterOnePage.marks()[targetSvn])
         assertEquals(OsnmaStatus.Phase.AUTHENTICATING, statusAfterOnePage.phase)
@@ -809,8 +811,8 @@ class OsnmaStoredNavDataTest {
         val targetAfterWt2 = statusAfterWt2.satellites.first { it.svn == targetSvn }
         assertTrue(targetAfterWt2.cedCurrent)
         assertTrue(targetAfterWt2.cedAuthenticated)
-        assertTrue(engineWt2.cedAuthenticatedFromStored(targetSvn))
-        assertFalse(engineWt2.cedAuthenticatedFromLive(targetSvn))
+        assertTrue(engineWt2.hasStoredCedAuth(targetSvn))
+        assertFalse(engineWt2.hasLiveCedAuth(targetSvn))
         assertEquals(OsnmaStatus.Phase.AUTHENTICATING, statusAfterWt2.phase)
     }
 
@@ -890,8 +892,8 @@ class OsnmaStoredNavDataTest {
         assertEquals(40, satMid.cedAuthBits)
         assertFalse(satMid.cedCurrent)
         assertFalse(satMid.cedAuthenticated)
-        assertTrue(engine.cedAuthenticatedFromStored(prnd))
-        assertFalse(engine.cedAuthenticatedFromLive(prnd))
+        assertTrue(engine.hasStoredCedAuth(prnd))
+        assertFalse(engine.hasLiveCedAuth(prnd))
         assertEquals(1, engine.optimizationStatistics.storedNavCandidatesOk)
 
         // Deliver sf3 carrying k3: sf2 tag mismatches stored oldCedBits -> evicted silently
@@ -1165,7 +1167,7 @@ class OsnmaStoredNavDataTest {
                 timeSync = timeSync,
                 storedNavData = exportedCed
             )
-            // First valid page stamps sessionStartGst cleanly without feeding nav/OSNMA data
+            // First valid page stamps the session-start anchor cleanly without nav/OSNMA data
             assertTrue(
                 engine.feedPage(
                     prnd,
@@ -1269,9 +1271,9 @@ class OsnmaStoredNavDataTest {
     }
 
     /**
-     * Rule 1 hardening: an initial page with `timeCertain == false` must not stamp
-     * `sessionStartGst` or prematurely relax the key-disclosure boundary; the first
-     * `timeCertain == true` page sets `sessionStartGst`.
+     * Rule 1 hardening: an initial page with `timeCertain == false` must not stamp the
+     * session-start anchor or prematurely relax the key-disclosure boundary; the first
+     * `timeCertain == true` page sets the anchor.
      */
     @Test
     fun securityRule1_uncertainFirstPage_doesNotRelaxSessionStartBoundary() {
@@ -1316,11 +1318,11 @@ class OsnmaStoredNavDataTest {
                 storedKey = k0.toStored(),
                 storedNavData = exportedCed
             )
-            // Uncertain early page at sfTag + 1 must NOT stamp sessionStartGst
+            // Uncertain early page at sfTag + 1 must NOT stamp the session-start anchor
             assertTrue(
                 engine.feedPage(prnd, sfTag.addSeconds(1), buildDummyPage(), timeCertain = false)
             )
-            // First certain page sets sessionStartGst
+            // First certain page sets the session-start anchor
             assertTrue(
                 engine.feedPage(
                     prnd,
@@ -1345,8 +1347,8 @@ class OsnmaStoredNavDataTest {
         val allowed = runWithUncertainFirstPage(19L)
         assertEquals(1, allowed.optimizationStatistics.storedNavCandidatesOk)
         assertEquals(1, allowed.statistics.tagsOkAdkd0)
-        assertTrue(allowed.cedAuthenticatedFromStored(prnd))
-        assertFalse(allowed.cedAuthenticatedFromLive(prnd))
+        assertTrue(allowed.hasStoredCedAuth(prnd))
+        assertFalse(allowed.hasLiveCedAuth(prnd))
     }
 
     /**
@@ -1427,8 +1429,8 @@ class OsnmaStoredNavDataTest {
         val withoutLiveNav = runCopCase(completeLiveAtSf1 = false)
         assertEquals(1, withoutLiveNav.optimizationStatistics.storedNavCandidatesOk)
         assertEquals(1, withoutLiveNav.statistics.tagsOkAdkd0)
-        assertTrue(withoutLiveNav.cedAuthenticatedFromStored(prnd))
-        assertFalse(withoutLiveNav.cedAuthenticatedFromLive(prnd))
+        assertTrue(withoutLiveNav.hasStoredCedAuth(prnd))
+        assertFalse(withoutLiveNav.hasLiveCedAuth(prnd))
 
         // Part 2: Derived skipped key k2 (sf2) vs received key k3 (sf3) at sessionStart = sf1+21
         // - k2 disclosure - 30 = (60 + 21) - 30 = 51 == sessionStart -> sf1 tag BLOCKED (0 trials)
@@ -1465,7 +1467,7 @@ class OsnmaStoredNavDataTest {
             storedKey = k0Part2.toStored(),
             storedNavData = exported
         )
-        // Stamp sessionStartGst at sf1 + 21 (page 10 of sf1)
+        // Stamp the session-start anchor at sf1 + 21 (page 10 of sf1)
         assertTrue(skippedEngine.feedPage(prnd, sf1.addSeconds(21), buildDummyPage()))
         feedSubframeMack(skippedEngine, prna, sf1, nmaHeaderOp, mackSf1)
         // Deliver pages 0..10 of sf2 (all tags including slot 5 bits 280..335, but missing
@@ -1768,6 +1770,7 @@ class OsnmaStoredNavDataTest {
             "37@1251.277200:42:$validHex", // svn = 37
             "11@1251.31:42:$validHex", // non-subframe tow = 31
             "11@-1.277200:42:$validHex", // negative wn
+            "11@4096.277200:42:$validHex", // wn past 12-bit Galileo range (0..4095)
             "11@1251.${Gst.SECS_IN_WEEK}:42:$validHex", // tow out of range
             "11@1251.277200:1024:$validHex", // iod = 1024
             "11@1251.277200:-1:$validHex", // iod = -1
@@ -1808,6 +1811,28 @@ class OsnmaStoredNavDataTest {
             val engine = OsnmaEngine(merkleRoot = null, storedNavData = bad)
             assertEquals("", engine.exportNavData())
         }
+
+        // Blank input must clear previously loaded stored candidates
+        for (blank in listOf("", "   \t\n  ")) {
+            val clearStore = NavDataStore()
+            clearStore.importStoredNavData(validEntry)
+            assertNotNull(clearStore.storedCandidate(11))
+            clearStore.importStoredNavData(blank)
+            assertNull(clearStore.storedCandidate(11))
+            assertEquals("", clearStore.exportNavData(null))
+        }
+
+        // Duplicate SVN within a single serialized string must be rejected atomically
+        val refStore12 = NavDataStore()
+        buildCedWords(iod = 43, seed = 0x25).forEach { refStore12.feed(12, sf, it) }
+        val validEntry12 = refStore12.exportNavData(sf)
+        val dupStore = NavDataStore()
+        dupStore.importStoredNavData(validEntry12)
+        assertNotNull(dupStore.storedCandidate(12))
+        dupStore.importStoredNavData("$validEntry12;$validEntry;$validEntry")
+        assertNull(dupStore.storedCandidate(11))
+        assertNull(dupStore.storedCandidate(12))
+        assertEquals("", dupStore.exportNavData(null))
     }
 
     // ------------------------------------------------------------------------------------------
@@ -1864,6 +1889,1146 @@ class OsnmaStoredNavDataTest {
         assertEquals(0, withSaved.optimizationStatistics.storedNavCandidatesOk)
         assertEquals(0, withSaved.optimizationStatistics.storedNavCandidatesRejected)
         assertEquals("", withSaved.exportNavData())
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // 7. Regression tests: dynamic TimeSync, captureLiveCompleteCed, live invalidation,
+    //    effectiveSubframe, mid-subframe gap=0s restart, out-of-order feed, warmStart->KROOT,
+    //    and protocol coverage
+    // ------------------------------------------------------------------------------------------
+
+    @Test
+    fun dynamicTimeSyncUpgrades_blockRule1BypassAndDoNotPruneUnderNone() {
+        val sf0 = Gst(1400, 0)
+        val sfTag = Gst(1400, 30) // msg = 1; MACLT 34: slot 2 = F00E, slot 5 = F12E
+        val sfKeyFast = Gst(1400, 60)
+        val sfKeySlow = Gst(1400, 360)
+        val nmaHeaderOp = ((NmaStatus.OPERATIONAL.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+        val chain = TeslaChain(
+            chainId = 1,
+            hashFunction = HashFunction.SHA_256,
+            macFunction = MacFunction.HMAC_SHA_256,
+            keySizeBytes = 16,
+            tagSizeBits = 40,
+            macLookupTable = 34,
+            alpha = 0x112233445566L
+        )
+        val kSlow = TeslaKey(Bits.fromHex("0123456789ABCDEF1020304050607080"), chain, sfKeySlow)
+        val kFast = kSlow.derive(10)
+        val k0 = kFast.derive(2)
+
+        val prna = 5
+        val prnd = 6
+        val store = NavDataStore()
+        buildCedWords(iod = 55, seed = 0x30).forEach { store.feed(prnd, sf0, it) }
+        val exportedCed = store.exportNavData(sf0)
+        val cedBits = store.cedAndStatus(prnd, sf0)!!.bits
+
+        val mackSfTag = ByteArray(SubframeLayout.MACK_BYTES)
+        val step = chain.tagSizeBits + 16
+        populateValidMaclt34TagInfos(mackSfTag, chain, prna, sfTag, unusedCrossSvn = 30)
+        writeTag(
+            mackSfTag, 2, step, chain.tagSizeBits,
+            prnd, prna, 0, 2, sfTag, kFast, cedBits
+        )
+        writeTag(
+            mackSfTag, 5, step, chain.tagSizeBits,
+            prnd, prna, 12, 2, sfTag, kSlow, cedBits
+        )
+        writeMacseq(mackSfTag, chain, prna, sfTag, kFast)
+        val mackFastKey = ByteArray(SubframeLayout.MACK_BYTES).also {
+            Bits.copy(kFast.data, 0, it, chain.keyOffsetBits, chain.keySizeBits)
+        }
+
+        fun feedMackPages(engine: OsnmaEngine, subframe: Gst, mack: ByteArray, range: IntRange) {
+            for (p in range) {
+                val hdr = if (p == 0) nmaHeaderOp else 0x01
+                engine.feedPage(
+                    prna,
+                    subframe.addSeconds(1 + 2 * p),
+                    buildNominalPage(ByteArray(16), hdr, mack.copyOfRange(p * 4, p * 4 + 4))
+                )
+            }
+        }
+
+        // 7a) SLOW_MAC_ONLY -> FULL exploit reproduction:
+        // Starting in SLOW_MAC_ONLY at sfTag + 1 and upgrading to FULL at page 10 (sfTag + 21)
+        // must NOT authorize ADKD 0 against the backdated SLOW_MAC_ONLY anchor (0 trials).
+        // Upgrading to FULL at sfTag + 321 (at kSlow's FULL boundary) still authorizes ADKD 12
+        // via the earlier SLOW_MAC_ONLY anchor (sfTag + 1 < sfTag + 21).
+        run {
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                timeSync = TimeSync.SLOW_MAC_ONLY,
+                storedNavData = exportedCed
+            )
+            assertTrue(engine.feedPage(prnd, sfTag.addSeconds(1), buildDummyPage()))
+            feedMackPages(engine, sfTag, mackSfTag, 0..9)
+            engine.timeSync = TimeSync.FULL
+            feedMackPages(engine, sfTag, mackSfTag, 10..14)
+            feedKeyPages(engine, prna, sfKeyFast, chain, kFast)
+
+            assertEquals(1, engine.statistics.teslaKeysVerified)
+            assertEquals(0, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(0, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(0, engine.statistics.tagsOkAdkd0)
+            assertEquals(0, engine.statistics.mackFailed)
+            assertTrue(engine.status().authenticatedSatellites.isEmpty())
+
+            // Upgrade SLOW_MAC_ONLY -> FULL at sfTag + 321 (where sessionStartFullGst fails the
+            // 30 s FULL margin for kSlow, so only the earlier SLOW_MAC_ONLY anchor authorizes it).
+            val slowUpgrade = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                timeSync = TimeSync.SLOW_MAC_ONLY,
+                storedNavData = exportedCed
+            )
+            assertTrue(slowUpgrade.feedPage(prnd, sfTag.addSeconds(1), buildDummyPage()))
+            feedSubframeMack(slowUpgrade, prna, sfTag, nmaHeaderOp, mackSfTag)
+            feedKeyPages(slowUpgrade, prna, sfKeyFast, chain, kFast)
+            slowUpgrade.timeSync = TimeSync.FULL
+            assertTrue(slowUpgrade.feedPage(prnd, sfTag.addSeconds(321), buildDummyPage()))
+            feedKeyPages(slowUpgrade, prna, sfKeySlow, chain, kSlow)
+
+            assertEquals(1, slowUpgrade.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(0, slowUpgrade.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(0, slowUpgrade.statistics.tagsOkAdkd0)
+            assertEquals(1, slowUpgrade.statistics.tagsOkAdkd12)
+            assertEquals(0, slowUpgrade.statistics.mackFailed)
+            assertTrue(slowUpgrade.status().satellites.first { it.svn == prnd }.cedAuthenticated)
+        }
+
+        // 7b) NONE -> FULL exploit reproduction:
+        // Early pages under NONE at sfTag + 1..19 followed by upgrade to FULL at page 10
+        // (sfTag + 21) must NOT authenticate ADKD 0 (0 trials); upgrading before page 10
+        // (at page 9, sfTag + 19) is permitted.
+        run {
+            val blocked = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                timeSync = TimeSync.NONE,
+                storedNavData = exportedCed
+            )
+            assertTrue(blocked.feedPage(prnd, sfTag.addSeconds(1), buildDummyPage()))
+            feedMackPages(blocked, sfTag, mackSfTag, 0..9)
+            blocked.timeSync = TimeSync.FULL
+            feedMackPages(blocked, sfTag, mackSfTag, 10..14)
+            feedSubframeMack(blocked, prna, sfKeyFast, nmaHeaderOp, mackFastKey)
+
+            assertEquals(1, blocked.statistics.teslaKeysVerified)
+            assertEquals(0, blocked.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(0, blocked.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(0, blocked.statistics.tagsOkAdkd0)
+            assertTrue(blocked.status().authenticatedSatellites.isEmpty())
+
+            val allowed = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                timeSync = TimeSync.NONE,
+                storedNavData = exportedCed
+            )
+            assertTrue(allowed.feedPage(prnd, sfTag.addSeconds(1), buildDummyPage()))
+            feedMackPages(allowed, sfTag, mackSfTag, 0..8)
+            allowed.timeSync = TimeSync.FULL
+            feedMackPages(allowed, sfTag, mackSfTag, 9..14)
+            feedSubframeMack(allowed, prna, sfKeyFast, nmaHeaderOp, mackFastKey)
+
+            assertEquals(1, allowed.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, allowed.statistics.tagsOkAdkd0)
+            assertTrue(allowed.status().satellites.first { it.svn == prnd }.cedAuthenticated)
+        }
+
+        // 7c) Pages received under TimeSync.NONE (even with out-of-range unverified GST before
+        // stored.lastSubframe) must NOT prematurely prune valid stored candidates.
+        run {
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                timeSync = TimeSync.NONE,
+                storedNavData = exportedCed
+            )
+            // Unverified GST 60 s before sf0 would yield age = -60 s and wipe storedCandidates if
+            // pruneStoredAtSessionStart ran under TimeSync.NONE.
+            assertTrue(engine.feedPage(prnd, sf0.addSeconds(-60), buildDummyPage()))
+            engine.timeSync = TimeSync.FULL
+            assertTrue(engine.feedPage(prnd, sfTag.addSeconds(1), buildDummyPage()))
+            feedSubframeMack(engine, prna, sfTag, nmaHeaderOp, mackSfTag)
+            feedSubframeMack(engine, prna, sfKeyFast, nmaHeaderOp, mackFastKey)
+
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, engine.statistics.tagsOkAdkd0)
+            assertTrue(engine.status().satellites.first { it.svn == prnd }.cedAuthenticated)
+            assertTrue(prnd in parseExportedNavData(engine.exportNavData()))
+        }
+    }
+
+    @Test
+    fun dynamicTimeSyncDowngrade_fullToSlowMacOnly_enforcesSlowMacBoundary() {
+        val sf0 = Gst(1400, 0)
+        val sfTag = Gst(1400, 30)
+        val sfKeyFast = Gst(1400, 60)
+        val sfKeySlow = Gst(1400, 360)
+        val nmaHeaderOp = ((NmaStatus.OPERATIONAL.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+        val chain = TeslaChain(
+            chainId = 1,
+            hashFunction = HashFunction.SHA_256,
+            macFunction = MacFunction.HMAC_SHA_256,
+            keySizeBytes = 16,
+            tagSizeBits = 40,
+            macLookupTable = 34,
+            alpha = 0x112233445566L
+        )
+        val kSlow = TeslaKey(Bits.fromHex("0123456789ABCDEF1020304050607080"), chain, sfKeySlow)
+        val kFast = kSlow.derive(10)
+        val k0 = kFast.derive(2)
+
+        val prna = 5
+        val prnd = 6
+        val store = NavDataStore()
+        buildCedWords(iod = 55, seed = 0x30).forEach { store.feed(prnd, sf0, it) }
+        val exportedCed = store.exportNavData(sf0)
+        val cedBits = store.cedAndStatus(prnd, sf0)!!.bits
+
+        val mackSfTag = ByteArray(SubframeLayout.MACK_BYTES)
+        val step = chain.tagSizeBits + 16
+        populateValidMaclt34TagInfos(mackSfTag, chain, prna, sfTag, unusedCrossSvn = 30)
+        writeTag(mackSfTag, 2, step, chain.tagSizeBits, prnd, prna, 0, 2, sfTag, kFast, cedBits)
+        writeTag(mackSfTag, 5, step, chain.tagSizeBits, prnd, prna, 12, 2, sfTag, kSlow, cedBits)
+        writeMacseq(mackSfTag, chain, prna, sfTag, kFast)
+        fun runDowngrade(startOffsetSeconds: Long): OsnmaEngine {
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                timeSync = TimeSync.FULL,
+                storedNavData = exportedCed
+            )
+            assertTrue(
+                engine.feedPage(prnd, sfTag.addSeconds(startOffsetSeconds), buildDummyPage())
+            )
+            engine.timeSync = TimeSync.SLOW_MAC_ONLY
+            feedSubframeMack(engine, prna, sfTag, nmaHeaderOp, mackSfTag)
+            feedKeyPages(engine, prna, sfKeyFast, chain, kFast)
+            feedKeyPages(engine, prna, sfKeySlow, chain, kSlow)
+            engine.flushSubframe()
+            return engine
+        }
+
+        // Start at sfTag + 19 under FULL, downgrade to SLOW_MAC_ONLY:
+        // ADKD 0 skipped, ADKD 12 verified (19 < 21).
+        val allowed = runDowngrade(19L)
+        assertEquals(0, allowed.statistics.tagsOkAdkd0)
+        assertEquals(1, allowed.statistics.tagsOkAdkd12)
+        assertEquals(1, allowed.optimizationStatistics.storedNavCandidatesOk)
+        assertTrue(allowed.status().satellites.first { it.svn == prnd }.cedAuthenticated)
+
+        // Start at sfTag + 21 under FULL (would allow ADKD 12 under FULL since 21 < 321), then
+        // downgrade to SLOW_MAC_ONLY: now enforces slowMargin (21 < 21 is false -> 0 trials).
+        val blocked = runDowngrade(21L)
+        assertEquals(0, blocked.statistics.tagsOkAdkd0)
+        assertEquals(0, blocked.statistics.tagsOkAdkd12)
+        assertEquals(0, blocked.optimizationStatistics.storedNavCandidatesOk)
+        assertEquals(0, blocked.optimizationStatistics.storedNavCandidatesRejected)
+        assertTrue(blocked.status().authenticatedSatellites.isEmpty())
+    }
+
+    @Test
+    fun captureLiveCompleteCed_refusesStaleStitchingAndStampsOldestWordSubframe() {
+        val sf0 = Gst(1400, 3600)
+        val words = buildCedWords(iod = 77, seed = 0x18)
+
+        // Multi-hour unpruned WT 1..4 + fresh WT 5 (5 hours later) must NOT assemble or bypass 4 h
+        val stalePrefixStore = NavDataStore()
+        for (i in 0 until 4) stalePrefixStore.feed(7, sf0, words[i])
+        val sfFiveHoursLater = sf0.addSeconds(5 * 3600L)
+        stalePrefixStore.feed(7, sfFiveHoursLater, words[4])
+        assertEquals("", stalePrefixStore.exportNavData(sfFiveHoursLater))
+        assertEquals("", stalePrefixStore.exportNavData(null))
+
+        // Stale WT 5 beyond depthSubframes (31 subframes older) must NOT stitch onto fresh WT 1..4
+        val staleWt5Store = NavDataStore()
+        staleWt5Store.feed(7, sf0, words[4])
+        val sfBeyondDepth = sf0.addSubframes(31)
+        for (i in 0 until 4) staleWt5Store.feed(7, sfBeyondDepth, words[i])
+        assertEquals("", staleWt5Store.exportNavData(sfBeyondDepth))
+        assertEquals("", staleWt5Store.exportNavData(null))
+
+        // Exact depthSubframes boundary (30 subframes): allowed, stamped with minSf = sf0
+        val boundaryStore = NavDataStore()
+        for (i in 0 until 4) boundaryStore.feed(7, sf0, words[i])
+        val sfAtDepth = sf0.addSubframes(30)
+        boundaryStore.feed(7, sfAtDepth, words[4])
+        val boundaryExport = parseExportedNavData(boundaryStore.exportNavData(sfAtDepth))
+        assertEquals(sf0, boundaryExport[7]?.lastSubframe)
+
+        // Multi-subframe valid WT 1..5 stamps oldest constituent word subframe (minSf)
+        val multiSfStore = NavDataStore()
+        val sf10 = Gst(1400, 300)
+        val sf11 = Gst(1400, 330)
+        val sf12 = Gst(1400, 360)
+        val sf13 = Gst(1400, 390)
+        multiSfStore.feed(8, sf10, words[0])
+        multiSfStore.feed(8, sf10, words[1])
+        multiSfStore.feed(8, sf11, words[2])
+        multiSfStore.feed(8, sf11, words[3])
+        multiSfStore.feed(8, sf12, words[4])
+        assertEquals(sf10, parseExportedNavData(multiSfStore.exportNavData(sf12))[8]?.lastSubframe)
+
+        // Refreshing WT 1..2 at sf13 advances minSf to sf11
+        multiSfStore.feed(8, sf13, words[0])
+        multiSfStore.feed(8, sf13, words[1])
+        assertEquals(sf11, parseExportedNavData(multiSfStore.exportNavData(sf13))[8]?.lastSubframe)
+    }
+
+    @Test
+    fun contradictingLiveWords_invalidateLiveCompleteCedSoSupersededIodIsNotExported() {
+        val sf1 = Gst(1400, 30)
+        val sf2 = Gst(1400, 60)
+        val oldWords = buildCedWords(iod = 10, seed = 0x10)
+        val newWords = buildCedWords(iod = 11, seed = 0x20)
+
+        // Each contradicting live WT 1..4 immediately clears liveCompleteCed
+        for (wt in 1..4) {
+            val store = NavDataStore()
+            oldWords.forEach { store.feed(9, sf1, it) }
+            assertEquals(10, parseExportedNavData(store.exportNavData(sf1))[9]?.iod)
+
+            store.feed(9, sf2, newWords[wt - 1])
+            assertEquals(
+                "WT $wt with new IOD must invalidate superseded liveCompleteCed",
+                "",
+                store.exportNavData(sf2)
+            )
+
+            // Completing the new IOD re-populates liveCompleteCed with IOD 11
+            newWords.forEach { store.feed(9, sf2, it) }
+            val updated = parseExportedNavData(store.exportNavData(sf2))[9]
+            assertNotNull(updated)
+            assertEquals(11, updated!!.iod)
+            assertEquals(sf2, updated.lastSubframe)
+        }
+
+        // Contradicting live WT 5 (bit flipped in [6..73)) within depthSubframes updates the block;
+        // beyond depthSubframes it clears liveCompleteCed without stitching old WT 1..4.
+        val flippedWt5 = oldWords[4].copyOf().also { Bits.set(it, 40, 1 - Bits.get(it, 40)) }
+        run {
+            val store = NavDataStore()
+            oldWords.forEach { store.feed(9, sf1, it) }
+            val beforeBits = parseExportedNavData(store.exportNavData(sf1))[9]!!.bits
+            store.feed(9, sf2, flippedWt5)
+            val afterEntry = parseExportedNavData(store.exportNavData(sf2))[9]
+            assertNotNull(afterEntry)
+            assertFalse(beforeBits.contentEquals(afterEntry!!.bits))
+            assertEquals(sf1, afterEntry.lastSubframe)
+        }
+        run {
+            val store = NavDataStore()
+            oldWords.forEach { store.feed(9, sf1, it) }
+            val sfLater = sf1.addSubframes(31)
+            store.feed(9, sfLater, flippedWt5)
+            assertEquals("", store.exportNavData(sfLater))
+        }
+
+        // Live WT 5 differing only in WN/TOW/spare bits (73..127) must NOT invalidate
+        run {
+            val store = NavDataStore()
+            oldWords.forEach { store.feed(9, sf1, it) }
+            val wt5TimeChanged = oldWords[4].copyOf().also {
+                Bits.write(it, 73, 12, 1401L)
+                Bits.write(it, 85, 20, 999L)
+            }
+            store.feed(9, sf2, wt5TimeChanged)
+            assertEquals(10, parseExportedNavData(store.exportNavData(sf2))[9]?.iod)
+        }
+    }
+
+    @Test
+    fun midSubframeZeroGapRestart_handlesMatchAndIodChangeWithoutEvictingStoredCandidate() {
+        val sf10 = Gst(1400, 300) // msg = 0; MACLT 34: slot 5 = F00E
+        val sf11 = Gst(1400, 330) // msg = 1; MACLT 34: slot 2 = F00E
+        val sf12 = Gst(1400, 360)
+        val nmaHeaderOp = ((NmaStatus.OPERATIONAL.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+        val chain = TeslaChain(
+            chainId = 1,
+            hashFunction = HashFunction.SHA_256,
+            macFunction = MacFunction.HMAC_SHA_256,
+            keySizeBytes = 16,
+            tagSizeBits = 40,
+            macLookupTable = 34,
+            alpha = 0x5566778899AAL
+        )
+        val k12 = TeslaKey(Bits.fromHex("AABBCCDDEEFF00112233445566778899"), chain, sf12)
+        val k11 = k12.previous()
+        val k10 = k11.previous()
+        val k9 = k10.previous()
+
+        val prna1 = 5
+        val prna2 = 7
+        val prnd = 6
+        val oldStore = NavDataStore()
+        buildCedWords(iod = 19, seed = 0x10).forEach { oldStore.feed(prnd, sf10, it) }
+        val oldCedBits = oldStore.cedAndStatus(prnd, sf10)!!.bits
+
+        val newStore = NavDataStore()
+        buildCedWords(iod = 20, seed = 0x60).forEach { newStore.feed(prnd, sf10, it) }
+        val exportedAtSf10 = newStore.exportNavData(sf10)
+        val newCedBits = newStore.cedAndStatus(prnd, sf10)!!.bits
+
+        val step = chain.tagSizeBits + 16
+        val mackSf12 = ByteArray(SubframeLayout.MACK_BYTES).also {
+            Bits.copy(k12.data, 0, it, chain.keyOffsetBits, chain.keySizeBits)
+        }
+
+        // Case A: Ephemeris unchanged between sf9 and sf10 -> ageSeconds == -30 verifies on sf10
+        run {
+            val mackSf10Match = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackSf10Match, chain, prna1, sf10, unusedCrossSvn = 30)
+            writeTag(
+                mackSf10Match, 5, step, chain.tagSizeBits,
+                prnd, prna1, 0, 2, sf10, k11, newCedBits
+            )
+            writeMacseq(mackSf10Match, chain, prna1, sf10, k11)
+            Bits.copy(k10.data, 0, mackSf10Match, chain.keyOffsetBits, chain.keySizeBits)
+            val mackSf11Key = ByteArray(SubframeLayout.MACK_BYTES).also {
+                Bits.copy(k11.data, 0, it, chain.keyOffsetBits, chain.keySizeBits)
+            }
+
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k9.toStored(),
+                storedNavData = exportedAtSf10
+            )
+            assertTrue(engine.feedPage(prnd, sf10.addSeconds(1), buildDummyPage()))
+            feedSubframeMack(engine, prna1, sf10, nmaHeaderOp, mackSf10Match)
+            feedSubframeMack(engine, prna1, sf11, nmaHeaderOp, mackSf11Key)
+            engine.flushSubframe()
+
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(0, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(1, engine.statistics.tagsOkAdkd0)
+            assertEquals(0, engine.statistics.tagsFailed)
+            val sat = engine.status().satellites.first { it.svn == prnd }
+            assertEquals(sf10, sat.cedAuthGst)
+            assertTrue(sat.cedAuthenticated)
+            assertTrue(engine.hasStoredCedAuth(prnd))
+        }
+
+        // Case B: Ephemeris changed at sf10 (sf9 had oldCedBits, sf10 has newCedBits):
+        // Two tags on sf10 mismatch -> only 1 trial (second suppressed via wasCandidateRejected),
+        // stored candidate is NOT evicted, and sf11 tag authenticates it cleanly.
+        run {
+            val mackSf10A = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackSf10A, chain, prna1, sf10, unusedCrossSvn = 30)
+            writeTag(
+                mackSf10A, 5, step, chain.tagSizeBits,
+                prnd, prna1, 0, 2, sf10, k11, oldCedBits
+            )
+            writeMacseq(mackSf10A, chain, prna1, sf10, k11)
+            Bits.copy(k10.data, 0, mackSf10A, chain.keyOffsetBits, chain.keySizeBits)
+
+            val mackSf10B = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackSf10B, chain, prna2, sf10, unusedCrossSvn = 30)
+            writeTag(
+                mackSf10B, 5, step, chain.tagSizeBits,
+                prnd, prna2, 0, 2, sf10, k11, oldCedBits
+            )
+            writeMacseq(mackSf10B, chain, prna2, sf10, k11)
+            Bits.copy(k10.data, 0, mackSf10B, chain.keyOffsetBits, chain.keySizeBits)
+
+            val mackSf11 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackSf11, chain, prna1, sf11, unusedCrossSvn = 30)
+            writeTag(
+                mackSf11, 2, step, chain.tagSizeBits,
+                prnd, prna1, 0, 2, sf11, k12, newCedBits
+            )
+            writeMacseq(mackSf11, chain, prna1, sf11, k12)
+            Bits.copy(k11.data, 0, mackSf11, chain.keyOffsetBits, chain.keySizeBits)
+
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k9.toStored(),
+                storedNavData = exportedAtSf10
+            )
+            assertTrue(engine.feedPage(prnd, sf10.addSeconds(1), buildDummyPage()))
+            feedSubframeMack(engine, prna1, sf10, nmaHeaderOp, mackSf10A)
+            feedSubframeMack(engine, prna2, sf10, nmaHeaderOp, mackSf10B)
+            feedSubframeMack(engine, prna1, sf11, nmaHeaderOp, mackSf11)
+
+            // After sf11 delivers k11: sf10 rejected once (prna2 suppressed), candidate preserved
+            assertEquals(0, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(0, engine.statistics.tagsFailed)
+            assertTrue(prnd in parseExportedNavData(engine.exportNavData()))
+
+            // sf12 delivers k12: sf11 tag authenticates stored newCedBits
+            feedSubframeMack(engine, prna1, sf12, nmaHeaderOp, mackSf12)
+            engine.flushSubframe()
+
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(1, engine.statistics.tagsOkAdkd0)
+            assertEquals(0, engine.statistics.tagsFailed)
+            val sat = engine.status().satellites.first { it.svn == prnd }
+            assertEquals(sf11, sat.cedAuthGst)
+            assertTrue(sat.cedAuthenticated)
+            assertTrue(engine.hasStoredCedAuth(prnd))
+        }
+    }
+
+    @Test
+    fun effectiveSubframe_extendsFourHourWindowAfterVerificationAndProtectsAgainstOlderRejection() {
+        val nmaHeaderOp = ((NmaStatus.OPERATIONAL.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+        val chain = TeslaChain(
+            chainId = 1,
+            hashFunction = HashFunction.SHA_256,
+            macFunction = MacFunction.HMAC_SHA_256,
+            keySizeBytes = 16,
+            tagSizeBits = 40,
+            macLookupTable = 34,
+            alpha = 0x66778899AABBL
+        )
+        val prna = 5
+        val prnd = 6
+        val step = chain.tagSizeBits + 16
+
+        // Part 1: Verification at exact 4 h (14,400 s) refreshes effectiveSubframe so a tag at
+        // 4 h + 30 s (14,430 s from initial lastSubframe) still verifies and exports consistently.
+        run {
+            val sf0 = Gst(1400, 18000)
+            val sf4h = sf0.addSeconds(NavDataStore.MAX_STORED_AGE_SECONDS) // tow = 32400 (msg 0)
+            val sfTag1 = sf4h.addSubframes(1) // msg 1, gstNav = sf4h (age 14,400 s)
+            val sfTag2 = sf4h.addSubframes(2) // msg 0, gstNav = sf4h + 30 s (age 14,430 s from sf0)
+            val sfKey3 = sf4h.addSubframes(3)
+
+            val refStore = NavDataStore()
+            buildCedWords(iod = 88, seed = 0x45).forEach { refStore.feed(prnd, sf0, it) }
+            val exported = refStore.exportNavData(sf0)
+            val cedBits = refStore.cedAndStatus(prnd, sf0)!!.bits
+
+            val k3 = TeslaKey(Bits.fromHex("11223344556677889900AABBCCDDEEFF"), chain, sfKey3)
+            val k2 = k3.previous()
+            val kStart = k2.derive(2)
+
+            val mack1 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mack1, chain, prna, sfTag1, unusedCrossSvn = 30)
+            writeTag(mack1, 2, step, chain.tagSizeBits, prnd, prna, 0, 2, sfTag1, k2, cedBits)
+            writeMacseq(mack1, chain, prna, sfTag1, k2)
+
+            val mack2 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mack2, chain, prna, sfTag2, unusedCrossSvn = 30)
+            writeTag(mack2, 5, step, chain.tagSizeBits, prnd, prna, 0, 2, sfTag2, k3, cedBits)
+            writeMacseq(mack2, chain, prna, sfTag2, k3)
+            Bits.copy(k2.data, 0, mack2, chain.keyOffsetBits, chain.keySizeBits)
+
+            val mack3 = ByteArray(SubframeLayout.MACK_BYTES).also {
+                Bits.copy(k3.data, 0, it, chain.keyOffsetBits, chain.keySizeBits)
+            }
+
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = kStart.toStored(),
+                storedNavData = exported
+            )
+            assertTrue(engine.feedPage(prnd, sf4h.addSeconds(1), buildDummyPage()))
+            feedSubframeMack(engine, prna, sfTag1, nmaHeaderOp, mack1)
+            feedSubframeMack(engine, prna, sfTag2, nmaHeaderOp, mack2)
+            feedSubframeMack(engine, prna, sfKey3, nmaHeaderOp, mack3)
+            engine.flushSubframe()
+
+            assertEquals(2, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(0, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(2, engine.statistics.tagsOkAdkd0)
+            val sat = engine.status().satellites.first { it.svn == prnd }
+            assertEquals(80, sat.cedAuthBits)
+            assertTrue(sat.cedCurrent)
+            assertTrue(sat.cedAuthenticated)
+            assertEquals(
+                sf4h.addSubframes(1),
+                parseExportedNavData(engine.exportNavData())[prnd]?.lastSubframe
+            )
+        }
+
+        // Part 2a: Unit check on NavDataStore.rejectStoredCandidate with effectiveSubframe
+        run {
+            val sf0 = Gst(1400, 0)
+            val sf5 = Gst(1400, 150)
+            val sf10 = Gst(1400, 300)
+            val sf11 = Gst(1400, 330)
+            val sf12 = Gst(1400, 360)
+
+            val ref = NavDataStore()
+            buildCedWords(iod = 31, seed = 0x12).forEach { ref.feed(prnd, sf0, it) }
+            val store = NavDataStore()
+            store.importStoredNavData(ref.exportNavData(sf0))
+            val cand = store.storedCandidate(prnd)!!
+            store.markStoredVerified(prnd, cand, sf10)
+            assertEquals(sf10, cand.effectiveSubframe)
+
+            // Rejections at gstTag < effectiveSubframe and gstTag == effectiveSubframe do not evict
+            store.rejectStoredCandidate(prnd, cand, sf5)
+            assertTrue(store.storedCandidate(prnd) === cand)
+            store.rejectStoredCandidate(prnd, cand, sf10)
+            assertTrue(store.storedCandidate(prnd) === cand)
+            assertTrue(store.wasCandidateRejected(prnd, cand.bits, sf10))
+            assertFalse(store.wasCandidateRejected(prnd, cand.bits, sf11))
+
+            // Rejection at gstTag > effectiveSubframe marks stale and evicts
+            store.rejectStoredCandidate(prnd, cand, sf11)
+            assertNull(store.storedCandidate(prnd))
+            assertTrue(store.wasCandidateRejected(prnd, cand.bits, sf12))
+        }
+
+        // Part 2b: End-to-end Slow MAC race: fast tag at sf12 verifies stored candidate (updating
+        // effectiveSubframe to sf11), then a delayed Slow MAC tag at sf11 (signing an older IOD
+        // from sf10) arrives with k22 at sf22 and fails without evicting the verified candidate.
+        run {
+            val sf0 = Gst(1400, 0)
+            val sf11 = Gst(1400, 330) // msg = 1; slot 5 = F12E Slow MAC (gstNav = sf10)
+            val sf12 = Gst(1400, 360) // msg = 0; slot 5 = F00E Fast ADKD 0 (gstNav = sf11)
+            val sf13 = Gst(1400, 390) // carries k13
+            val sf22 = Gst(1400, 660) // sf11 + 330 s: carries k22 (msg = 0; slot 5 = F00E)
+            val sf23 = Gst(1400, 690) // carries k23
+
+            val oldStore = NavDataStore()
+            buildCedWords(iod = 40, seed = 0x10).forEach { oldStore.feed(prnd, sf0, it) }
+            val oldCedBits = oldStore.cedAndStatus(prnd, sf0)!!.bits
+
+            val newStore = NavDataStore()
+            buildCedWords(iod = 41, seed = 0x70).forEach { newStore.feed(prnd, sf0, it) }
+            val exportedNew = newStore.exportNavData(sf0)
+            val newCedBits = newStore.cedAndStatus(prnd, sf0)!!.bits
+
+            val k23 = TeslaKey(Bits.fromHex("0F1E2D3C4B5A69788796A5B4C3D2E1F0"), chain, sf23)
+            val k22 = k23.previous()
+            val k13 = k22.derive(9)
+            val k12 = k13.previous()
+            val kStart = k12.derive(2)
+
+            val mackSf11 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackSf11, chain, prna, sf11, unusedCrossSvn = 30)
+            writeTag(mackSf11, 5, step, chain.tagSizeBits, prnd, prna, 12, 2, sf11, k22, oldCedBits)
+            writeMacseq(mackSf11, chain, prna, sf11, k12)
+
+            val mackSf12 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackSf12, chain, prna, sf12, unusedCrossSvn = 30)
+            writeTag(mackSf12, 5, step, chain.tagSizeBits, prnd, prna, 0, 2, sf12, k13, newCedBits)
+            writeMacseq(mackSf12, chain, prna, sf12, k13)
+
+            val mackSf22 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackSf22, chain, prna, sf22, unusedCrossSvn = 30)
+            writeTag(mackSf22, 5, step, chain.tagSizeBits, prnd, prna, 0, 2, sf22, k23, newCedBits)
+            writeMacseq(mackSf22, chain, prna, sf22, k23)
+            Bits.copy(k22.data, 0, mackSf22, chain.keyOffsetBits, chain.keySizeBits)
+
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = kStart.toStored(),
+                storedNavData = exportedNew
+            )
+            assertTrue(engine.feedPage(prnd, sf11.addSeconds(1), buildDummyPage()))
+            feedSubframeMack(engine, prna, sf11, nmaHeaderOp, mackSf11)
+            feedSubframeMack(engine, prna, sf12, nmaHeaderOp, mackSf12)
+            feedKeyPages(engine, prna, sf13, chain, k13)
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertTrue(engine.status().satellites.first { it.svn == prnd }.cedAuthenticated)
+
+            // Deliver k22: sf11 Slow MAC tag mismatches oldCedBits vs stored newCedBits,
+            // but gstTag (sf11) == effectiveSubframe (sf11) so candidate is NOT evicted.
+            feedSubframeMack(engine, prna, sf22, nmaHeaderOp, mackSf22)
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(0, engine.statistics.tagsFailed)
+            assertEquals(0, engine.statistics.mackFailed)
+            assertTrue(engine.status().satellites.first { it.svn == prnd }.cedAuthenticated)
+            assertTrue(prnd in parseExportedNavData(engine.exportNavData()))
+
+            // Deliver k23: sf22 fast tag still authenticates stored candidate
+            feedKeyPages(engine, prna, sf23, chain, k23)
+            assertEquals(2, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(80, engine.status().satellites.first { it.svn == prnd }.cedAuthBits)
+            assertEquals(0, engine.statistics.mackFailed)
+        }
+    }
+
+    @Test
+    fun navDataStore_outOfOrderFeed_preservesChronologicalOrderAndNewestConflictDetection() {
+        val sf18 = Gst(1400, 540)
+        val sf20 = Gst(1400, 600)
+        val sf25 = Gst(1400, 750)
+        val sf50 = Gst(1400, 1500)
+        val sf19 = Gst(1400, 570) // 31 subframes before sf50 (> depthSubframes = 30)
+
+        val iod10Words = buildCedWords(iod = 10, seed = 0x10)
+        val iod11Words = buildCedWords(iod = 11, seed = 0x20)
+        val iod20Words = buildCedWords(iod = 20, seed = 0x40)
+
+        val ref10 = NavDataStore().also { s -> iod10Words.forEach { s.feed(7, sf18, it) } }
+        val iod10Bits = ref10.cedAndStatus(7, sf18)!!.bits
+        val ref20 = NavDataStore().also { s -> iod20Words.forEach { s.feed(7, sf20, it) } }
+        val iod20Bits = ref20.cedAndStatus(7, sf20)!!.bits
+
+        val store = NavDataStore()
+        // Feed newer complete IOD 20 at sf20 first, then out-of-order repaired IOD 10 at sf18
+        iod20Words.forEach { store.feed(7, sf20, it) }
+        iod10Words.forEach { store.feed(7, sf18, it) }
+
+        val atSf18 = store.cedAndStatus(7, sf18)
+        val atSf20 = store.cedAndStatus(7, sf20)
+        assertNotNull(atSf18)
+        assertNotNull(atSf20)
+        assertEquals(0, atSf18!!.maxAge)
+        assertEquals(0, atSf20!!.maxAge)
+        assertTrue(iod10Bits.contentEquals(atSf18.bits))
+        assertTrue(iod20Bits.contentEquals(atSf20.bits))
+
+        // Older repaired words must NOT replace liveCompleteCed or mask contradicting newer words
+        val exported = parseExportedNavData(store.exportNavData(sf20))[7]
+        assertNotNull(exported)
+        assertEquals(20, exported!!.iod)
+        assertEquals(sf20, exported.lastSubframe)
+        assertTrue(store.contradictsLiveCedWords(7, iod10Bits))
+        assertFalse(store.contradictsLiveCedWords(7, iod20Bits))
+
+        // In-place replacement of an existing older subframe entry
+        store.feed(7, sf25, iod20Words[0])
+        store.feed(7, sf18, iod11Words[0])
+        assertEquals(11, Bits.readInt(store.cedAndStatus(7, sf18)!!.bits, 0, 10))
+        assertEquals(20, Bits.readInt(store.cedAndStatus(7, sf20)!!.bits, 0, 10))
+
+        // Out-of-order entry older than depthSubframes behind latest is ignored
+        val pruneStore = NavDataStore()
+        pruneStore.feed(8, sf50, iod20Words[0])
+        pruneStore.feed(8, sf19, iod10Words[0]) // 31 subframes older -> ignored
+        for (i in 1 until 5) pruneStore.feed(8, sf19, iod10Words[i])
+        assertNull(pruneStore.cedAndStatus(8, sf19))
+        // Exactly 30 subframes older (sf20) is accepted
+        pruneStore.feed(8, sf20, iod10Words[0])
+        for (i in 1 until 5) pruneStore.feed(8, sf20, iod10Words[i])
+        assertNotNull(pruneStore.cedAndStatus(8, sf20))
+    }
+
+    @Test
+    fun warmStartKrootConfirmation_doesNotDoubleTryStoredCandidatesOrInflateBits() {
+        val pages = loadGscPages()
+        val gscPubKey = TestVectors.publicKey1()
+        val gscRoot = Bits.fromHex(TestVectors.MERKLE_ROOT_1)
+        val gscKroots = listOf(captureGscBuiltInKroot())
+
+        val splitTotal = pages.first().gst.totalSeconds + 120L
+        val s1Pages = pages.filter { it.gst.totalSeconds < splitTotal }
+        val s2Pages = pages.filter { it.gst.totalSeconds >= splitTotal }
+        val capture = runSession1(s1Pages, gscRoot, listOf(gscPubKey), gscKroots)
+        val targetSvn = findCrossAuthTargetInFirstSubframe(
+            s2Pages, gscRoot, listOf(gscPubKey), capture.storedKey, gscKroots,
+            capture.exportedNavData
+        )
+        val singleValid = singleEntryExport(capture.exportedNavData, targetSvn)
+        val singleCorrupt = singleEntryExport(flipCedBit(capture.exportedNavData, 300), targetSvn)
+
+        fun maskLiveNavWords(page: InavPage): InavPage =
+            if (page.wordType in 1..6 || page.wordType == 10) replaceWordWithWt16(page) else page
+
+        fun feedUntilPendingKrootAndTrial(engine: OsnmaEngine, isPending: () -> Boolean) {
+            var stopAfterSf: Gst? = null
+            for (p in s2Pages) {
+                val sf = p.gst.subframe()
+                if (stopAfterSf != null && sf > stopAfterSf) break
+                engine.feedPage(p.svn, p.gst, maskLiveNavWords(p.page))
+                val opt = engine.optimizationStatistics
+                val tried = opt.storedNavCandidatesOk > 0 || opt.storedNavCandidatesRejected > 0
+                if (stopAfterSf == null && isPending() && tried) {
+                    stopAfterSf = sf
+                }
+            }
+        }
+
+        // Valid stored candidate: warmStart verifies tags while KROOT waits for public key;
+        // adding public key confirms KROOT and runs retryRecentTeslaKeys without double-counting
+        // storedNavCandidatesOk, tagsOk, or cedAuthBits.
+        run {
+            var krootPending = false
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                initialKeys = emptyList(),
+                listener = object : OsnmaEngine.Listener {
+                    override fun onEvent(event: OsnmaEvent) {
+                        if ("waiting for public key" in event.message) krootPending = true
+                    }
+                },
+                storedKey = capture.storedKey,
+                storedNavData = singleValid
+            )
+            feedUntilPendingKrootAndTrial(engine) { krootPending }
+            assertTrue("Expected pending DSM-KROOT before adding public key", krootPending)
+            assertEquals(0, engine.statistics.krootVerified)
+            assertTrue(engine.status().warmStart)
+
+            val candOkBefore = engine.optimizationStatistics.storedNavCandidatesOk
+            val candRejBefore = engine.optimizationStatistics.storedNavCandidatesRejected
+            val tagsOkBefore = engine.statistics.tagsOk
+            val teslaBefore = engine.statistics.teslaKeysVerified
+            val satBefore = engine.status().satellites.first { it.svn == targetSvn }
+            assertTrue("Expected stored candidates verified before KROOT", candOkBefore > 0)
+            assertTrue(satBefore.cedAuthBits >= SatelliteAuthStatus.MIN_AUTH_BITS)
+
+            // Trigger DSM-KROOT verification -> warmStart confirmation -> retryRecentTeslaKeys
+            engine.addPublicKey(gscPubKey)
+
+            assertEquals(1, engine.statistics.krootVerified)
+            assertFalse(engine.status().warmStart)
+            assertTrue(
+                "Expected retryRecentTeslaKeys to re-verify recent keys",
+                engine.statistics.teslaKeysVerified > teslaBefore
+            )
+            assertEquals(candOkBefore, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(candRejBefore, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(tagsOkBefore, engine.statistics.tagsOk)
+            val satAfter = engine.status().satellites.first { it.svn == targetSvn }
+            assertEquals(satBefore.cedAuthBits, satAfter.cedAuthBits)
+            assertEquals(satBefore.tagsOk, satAfter.tagsOk)
+        }
+
+        // Corrupted stored candidate: retryRecentTeslaKeys also does not double-reject
+        run {
+            var krootPending = false
+            val engine = OsnmaEngine(
+                merkleRoot = null,
+                initialKeys = emptyList(),
+                listener = object : OsnmaEngine.Listener {
+                    override fun onEvent(event: OsnmaEvent) {
+                        if ("waiting for public key" in event.message) krootPending = true
+                    }
+                },
+                storedKey = capture.storedKey,
+                storedNavData = singleCorrupt
+            )
+            feedUntilPendingKrootAndTrial(engine) { krootPending }
+            assertTrue("Expected pending DSM-KROOT before adding public key", krootPending)
+            val teslaBefore = engine.statistics.teslaKeysVerified
+            assertEquals(0, engine.statistics.krootVerified)
+            assertEquals(0, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesRejected)
+
+            engine.addPublicKey(gscPubKey)
+
+            assertEquals(1, engine.statistics.krootVerified)
+            assertTrue(
+                "Expected retryRecentTeslaKeys to re-verify recent keys",
+                engine.statistics.teslaKeysVerified > teslaBefore
+            )
+            assertEquals(0, engine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, engine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(0, engine.statistics.tagsFailed)
+        }
+    }
+
+    @Test
+    fun protocolCoverage_tag0SelfAuth_nmaStatusFiltering_andSub40BitAccumulation() {
+        val chain40 = TeslaChain(
+            chainId = 1,
+            hashFunction = HashFunction.SHA_256,
+            macFunction = MacFunction.HMAC_SHA_256,
+            keySizeBytes = 16,
+            tagSizeBits = 40,
+            macLookupTable = 34,
+            alpha = 0x778899AABBCCL
+        )
+        val nmaHeaderOp = ((NmaStatus.OPERATIONAL.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+        val nmaHeaderTest = ((NmaStatus.TEST.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+        val nmaHeaderReserved = ((NmaStatus.RESERVED.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+        val nmaHeaderDontUse = ((NmaStatus.DONT_USE.ordinal shl 6) or (1 shl 4) or
+            (Cpks.NOMINAL.ordinal shl 1)).toByte()
+
+        // 7d) Tag0 self-auth stored candidate verification (valid and corrupted)
+        run {
+            val sf0 = Gst(1400, 0)
+            val sfTag = Gst(1400, 30)
+            val sfKey = Gst(1400, 60)
+            val prna = 5
+            val kKey = TeslaKey(Bits.fromHex("2122232425262728292A2B2C2D2E2F30"), chain40, sfKey)
+            val k0 = kKey.derive(2)
+
+            val store = NavDataStore()
+            buildCedWords(iod = 60, seed = 0x22).forEach { store.feed(prna, sf0, it) }
+            val exported = store.exportNavData(sf0)
+            val cedBits = store.cedAndStatus(prna, sf0)!!.bits
+
+            val mackTag = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt34TagInfos(mackTag, chain40, prna, sfTag, unusedCrossSvn = 30)
+            writeTag0(mackTag, chain40.tagSizeBits, prna, cop = 2, sfTag, kKey, cedBits)
+            writeMacseq(mackTag, chain40, prna, sfTag, kKey)
+            val mackKey = ByteArray(SubframeLayout.MACK_BYTES).also {
+                Bits.copy(kKey.data, 0, it, chain40.keyOffsetBits, chain40.keySizeBits)
+            }
+
+            val validEngine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                storedNavData = exported
+            )
+            feedSubframeMack(validEngine, prna, sfTag, nmaHeaderOp, mackTag)
+            feedSubframeMack(validEngine, prna, sfKey, nmaHeaderOp, mackKey)
+
+            assertEquals(1, validEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(0, validEngine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(1, validEngine.statistics.tagsOkAdkd0)
+            assertEquals(0, validEngine.statistics.tagsFailed)
+            val sat = validEngine.status().satellites.first { it.svn == prna }
+            assertEquals(40, sat.cedAuthBits)
+            assertEquals(listOf(prna), sat.cedAuthenticatedBy)
+            assertTrue(sat.cedAuthenticated)
+            assertTrue(validEngine.hasStoredCedAuth(prna))
+            assertFalse(validEngine.hasLiveCedAuth(prna))
+
+            val corruptEngine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                storedNavData = flipCedBit(exported, 300)
+            )
+            feedSubframeMack(corruptEngine, prna, sfTag, nmaHeaderOp, mackTag)
+            feedSubframeMack(corruptEngine, prna, sfKey, nmaHeaderOp, mackKey)
+
+            assertEquals(0, corruptEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, corruptEngine.optimizationStatistics.storedNavCandidatesRejected)
+            assertEquals(0, corruptEngine.statistics.tagsFailed)
+            assertTrue(corruptEngine.status().authenticatedSatellites.isEmpty())
+        }
+
+        // 7e) NmaStatus.TEST vs RESERVED vs DONT_USE
+        run {
+            val krootStart = Gst(1400, 3600)
+            val sfDsm = krootStart.addSubframes(-2) // 3540
+            val sfTag = krootStart.addSubframes(1) // 3630 (msg = 1; slot 2 = F00E; gstNav = 3600)
+            val sfKey = krootStart.addSubframes(2) // 3660
+            val prna = 5
+            val prnd = 6
+            val step = chain40.tagSizeBits + 16
+
+            val store = NavDataStore()
+            buildCedWords(iod = 61, seed = 0x33).forEach { store.feed(prnd, sfDsm, it) }
+            val exported = store.exportNavData(sfDsm)
+            val cedBits = store.cedAndStatus(prnd, sfDsm)!!.bits
+
+            val kKey = TeslaKey(Bits.fromHex("3132333435363738393A3B3C3D3E3F40"), chain40, sfKey)
+            val kroot = kKey.derive(3) // 3570 = krootStart - 30
+            val (pubKey, dsmKrootBytes) = buildSignedDsmKroot(
+                pkid = 1,
+                chain = chain40,
+                krootStart = krootStart,
+                krootBytes = kroot.data,
+                nmaHeader = NmaHeader(nmaHeaderOp.toInt() and 0xFF)
+            )
+
+            fun runWithNmaStatus(status: NmaStatus, headerByte: Byte): OsnmaEngine {
+                val mackTag = ByteArray(SubframeLayout.MACK_BYTES)
+                populateValidMaclt34TagInfos(mackTag, chain40, prna, sfTag, unusedCrossSvn = 30)
+                writeTag(
+                    mackTag, 2, step, chain40.tagSizeBits,
+                    prnd, prna, 0, 4, sfTag, kKey, cedBits, nmaStatus = status
+                )
+                writeMacseq(mackTag, chain40, prna, sfTag, kKey)
+                val mackKey = ByteArray(SubframeLayout.MACK_BYTES).also {
+                    Bits.copy(kKey.data, 0, it, chain40.keyOffsetBits, chain40.keySizeBits)
+                }
+
+                val engine = OsnmaEngine(
+                    merkleRoot = null,
+                    initialKeys = listOf(pubKey),
+                    storedNavData = exported
+                )
+                assertTrue(engine.feedPage(prnd, sfDsm.addSeconds(1), buildDummyPage()))
+                // Deliver verified DSM-KROOT at sfDsm so warmStart == false (even for DONT_USE)
+                val nonZeroMack = byteArrayOf(0, 0, 0, 1)
+                for (blockId in 0 until 8) {
+                    val svn = blockId + 10
+                    engine.feedPage(
+                        svn,
+                        sfDsm.addSeconds(1),
+                        buildNominalPage(ByteArray(16), nmaHeaderOp, nonZeroMack)
+                    )
+                    val dsmHdr = ((1 shl 4) or blockId).toByte()
+                    engine.feedPage(
+                        svn,
+                        sfDsm.addSeconds(3),
+                        buildNominalPage(ByteArray(16), dsmHdr, nonZeroMack)
+                    )
+                    for (idx in 0 until 13) {
+                        engine.feedPage(
+                            svn,
+                            sfDsm.addSeconds(5 + 2 * idx),
+                            buildNominalPage(
+                                ByteArray(16),
+                                dsmKrootBytes[blockId * 13 + idx],
+                                nonZeroMack
+                            )
+                        )
+                    }
+                }
+                assertEquals(1, engine.statistics.krootVerified)
+                assertFalse(engine.status().warmStart)
+
+                feedSubframeMack(engine, prna, sfTag, headerByte, mackTag)
+                feedSubframeMack(engine, prna, sfKey, headerByte, mackKey)
+                engine.flushSubframe()
+                return engine
+            }
+
+            // NmaStatus.TEST: authenticates and refreshes lastVerifiedNavGst to krootStart
+            val testEngine = runWithNmaStatus(NmaStatus.TEST, nmaHeaderTest)
+            assertEquals(1, testEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(0, testEngine.statistics.tagsFailed)
+            assertEquals(0, testEngine.statistics.mackFailed)
+            val testSat = testEngine.status().satellites.first { it.svn == prnd }
+            assertEquals(40, testSat.cedAuthBits)
+            assertTrue(testSat.cedAuthenticated)
+            assertTrue(testEngine.hasStoredCedAuth(prnd))
+            assertEquals(
+                krootStart,
+                parseExportedNavData(testEngine.exportNavData())[prnd]?.lastSubframe
+            )
+
+            // NmaStatus.RESERVED: MAC checks out, but does not count toward auth or refresh GST
+            val reservedEngine = runWithNmaStatus(NmaStatus.RESERVED, nmaHeaderReserved)
+            assertEquals(1, reservedEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, reservedEngine.statistics.tagsOkAdkd0)
+            assertEquals(0, reservedEngine.statistics.tagsFailed)
+            val reservedSat = reservedEngine.status().satellites.first { it.svn == prnd }
+            assertEquals(0, reservedSat.cedAuthBits)
+            assertFalse(reservedSat.cedAuthenticated)
+            assertFalse(reservedEngine.hasStoredCedAuth(prnd))
+            assertEquals(
+                sfDsm,
+                parseExportedNavData(reservedEngine.exportNavData())[prnd]?.lastSubframe
+            )
+
+            // NmaStatus.DONT_USE: MAC checks out, but does not count toward auth or refresh GST
+            val dontUseEngine = runWithNmaStatus(NmaStatus.DONT_USE, nmaHeaderDontUse)
+            assertEquals(1, dontUseEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(1, dontUseEngine.statistics.tagsOkAdkd0)
+            assertEquals(0, dontUseEngine.statistics.tagsFailed)
+            assertEquals(OsnmaStatus.Phase.DONT_USE, dontUseEngine.status().phase)
+            assertTrue(dontUseEngine.status().marks().isEmpty())
+            val dontUseSat = dontUseEngine.status().satellites.first { it.svn == prnd }
+            assertEquals(0, dontUseSat.cedAuthBits)
+            assertFalse(dontUseSat.cedAuthenticated)
+            assertFalse(dontUseEngine.hasStoredCedAuth(prnd))
+            assertEquals(
+                sfDsm,
+                parseExportedNavData(dontUseEngine.exportNavData())[prnd]?.lastSubframe
+            )
+        }
+
+        // 7f) Sub-40-bit (20-bit tag, MACLT 28) stored+live and stored+stored accumulation
+        run {
+            val chain20 = TeslaChain(
+                chainId = 1,
+                hashFunction = HashFunction.SHA_256,
+                macFunction = MacFunction.HMAC_SHA_256,
+                keySizeBytes = 16,
+                tagSizeBits = 20,
+                macLookupTable = 28,
+                alpha = 0x8899AABBCCDDL
+            )
+            val sf0 = Gst(1400, 0)
+            val sf1 = Gst(1400, 30)
+            val sf2 = Gst(1400, 60)
+            val sf3 = Gst(1400, 90)
+            val prna = 5
+            val prnd = 6
+            val step20 = chain20.tagSizeBits + 16
+
+            val cedWords = buildCedWords(iod = 62, seed = 0x44)
+            val store = NavDataStore()
+            cedWords.forEach { store.feed(prnd, sf0, it) }
+            val exported = store.exportNavData(sf0)
+            val cedBits = store.cedAndStatus(prnd, sf0)!!.bits
+
+            val k3 = TeslaKey(Bits.fromHex("4142434445464748494A4B4C4D4E4F50"), chain20, sf3)
+            val k2 = k3.previous()
+            val k0 = k2.derive(2)
+
+            val mackSf1 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt28TagInfos(mackSf1, chain20, prna, sf1, unusedCrossSvn = 30)
+            writeTag(mackSf1, 1, step20, 20, prnd, prna, 0, 2, sf1, k2, cedBits)
+            writeMacseq(mackSf1, chain20, prna, sf1, k2)
+
+            val mackSf2 = ByteArray(SubframeLayout.MACK_BYTES)
+            populateValidMaclt28TagInfos(mackSf2, chain20, prna, sf2, unusedCrossSvn = 30)
+            writeTag(mackSf2, 1, step20, 20, prnd, prna, 0, 2, sf2, k3, cedBits)
+            writeMacseq(mackSf2, chain20, prna, sf2, k3)
+            Bits.copy(k2.data, 0, mackSf2, chain20.keyOffsetBits, chain20.keySizeBits)
+
+            val mackSf3 = ByteArray(SubframeLayout.MACK_BYTES).also {
+                Bits.copy(k3.data, 0, it, chain20.keyOffsetBits, chain20.keySizeBits)
+            }
+
+            // Stored 20-bit tag (sf1) + matching live 20-bit tag (sf2) accumulate to 40 bits
+            val mixedEngine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                storedNavData = exported
+            )
+            // Feed live WT 1..5 in sf1: sf1 tag (gstNav = sf0) uses stored; sf2 tag (gstNav = sf1)
+            // uses live CED.
+            for (i in cedWords.indices) {
+                assertTrue(
+                    mixedEngine.feedPage(
+                        prnd,
+                        sf1.addSeconds(1 + 2 * i),
+                        buildNominalPage(cedWords[i])
+                    )
+                )
+            }
+            feedSubframeMack(mixedEngine, prna, sf1, nmaHeaderOp, mackSf1)
+            feedSubframeMack(mixedEngine, prna, sf2, nmaHeaderOp, mackSf2)
+
+            val midSat = mixedEngine.status().satellites.first { it.svn == prnd }
+            assertEquals(1, mixedEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(20, midSat.cedAuthBits)
+            assertTrue(midSat.cedCurrent)
+            assertFalse(midSat.cedAuthenticated)
+            assertTrue(mixedEngine.hasStoredCedAuth(prnd))
+            assertFalse(mixedEngine.hasLiveCedAuth(prnd))
+            assertEquals(OsnmaStatus.Phase.WAITING_FOR_TAGS, mixedEngine.status().phase)
+
+            feedSubframeMack(mixedEngine, prna, sf3, nmaHeaderOp, mackSf3)
+            val finalSat = mixedEngine.status().satellites.first { it.svn == prnd }
+            assertEquals(1, mixedEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(2, mixedEngine.statistics.tagsOkAdkd0)
+            assertEquals(0, mixedEngine.statistics.tagsFailed)
+            assertEquals(40, finalSat.cedAuthBits)
+            assertTrue(finalSat.cedAuthenticated)
+            assertTrue(mixedEngine.hasStoredCedAuth(prnd))
+            assertTrue(mixedEngine.hasLiveCedAuth(prnd))
+            assertEquals(OsnmaStatus.Phase.AUTHENTICATING, mixedEngine.status().phase)
+
+            // Two 20-bit stored-only tags (no live CED) also accumulate to 40 bits
+            val storedOnlyEngine = OsnmaEngine(
+                merkleRoot = null,
+                storedKey = k0.toStored(),
+                storedNavData = exported
+            )
+            assertTrue(storedOnlyEngine.feedPage(prnd, sf1.addSeconds(1), buildDummyPage()))
+            feedSubframeMack(storedOnlyEngine, prna, sf1, nmaHeaderOp, mackSf1)
+            feedSubframeMack(storedOnlyEngine, prna, sf2, nmaHeaderOp, mackSf2)
+            val storedMid = storedOnlyEngine.status().satellites.first { it.svn == prnd }
+            assertEquals(20, storedMid.cedAuthBits)
+            assertFalse(storedMid.cedAuthenticated)
+
+            feedSubframeMack(storedOnlyEngine, prna, sf3, nmaHeaderOp, mackSf3)
+            val storedSat = storedOnlyEngine.status().satellites.first { it.svn == prnd }
+            assertEquals(2, storedOnlyEngine.optimizationStatistics.storedNavCandidatesOk)
+            assertEquals(40, storedSat.cedAuthBits)
+            assertTrue(storedSat.cedAuthenticated)
+            assertTrue(storedOnlyEngine.hasStoredCedAuth(prnd))
+            assertFalse(storedOnlyEngine.hasLiveCedAuth(prnd))
+        }
     }
 
     // ------------------------------------------------------------------------------------------
@@ -2038,7 +3203,8 @@ class OsnmaStoredNavDataTest {
         cop: Int,
         gstTag: Gst,
         key: TeslaKey,
-        cedBits: ByteArray
+        cedBits: ByteArray,
+        nmaStatus: NmaStatus = NmaStatus.OPERATIONAL
     ) {
         val tagOffset = slotIndex * step
         val infoOffset = tagOffset + tagSizeBits
@@ -2052,11 +3218,34 @@ class OsnmaStoredNavDataTest {
             .put(gstTag.wn.toLong(), 12)
             .put(gstTag.tow.toLong(), 20)
             .put((slotIndex + 1).toLong(), 8)
-            .put(NmaStatus.OPERATIONAL.ordinal.toLong(), 2)
+            .put(nmaStatus.ordinal.toLong(), 2)
             .putBits(cedBits, 0, NavDataStore.CED_BITS)
             .toByteArray()
         val mac = OsnmaCrypto.hmacSha256(key.data, input)
         Bits.copy(mac, 0, mack, tagOffset, tagSizeBits)
+    }
+
+    private fun writeTag0(
+        mack: ByteArray,
+        tagSizeBits: Int,
+        prna: Int,
+        cop: Int,
+        gstTag: Gst,
+        key: TeslaKey,
+        cedBits: ByteArray,
+        nmaStatus: NmaStatus = NmaStatus.OPERATIONAL
+    ) {
+        Bits.write(mack, tagSizeBits + 12, 4, cop.toLong())
+        val input = BitWriter(96)
+            .put(prna.toLong(), 8)
+            .put(gstTag.wn.toLong(), 12)
+            .put(gstTag.tow.toLong(), 20)
+            .put(1L, 8)
+            .put(nmaStatus.ordinal.toLong(), 2)
+            .putBits(cedBits, 0, NavDataStore.CED_BITS)
+            .toByteArray()
+        val mac = OsnmaCrypto.hmacSha256(key.data, input)
+        Bits.copy(mac, 0, mack, 0, tagSizeBits)
     }
 
     private fun replaceWordWithWt16(page: InavPage): InavPage {
@@ -2145,6 +3334,147 @@ class OsnmaStoredNavDataTest {
                 buildNominalPage(ByteArray(16), hdr, slice)
             )
         }
+    }
+
+    private fun feedKeyPages(
+        engine: OsnmaEngine,
+        prna: Int,
+        subframe: Gst,
+        chain: TeslaChain,
+        key: TeslaKey
+    ) {
+        val mack = ByteArray(SubframeLayout.MACK_BYTES).also {
+            Bits.copy(key.data, 0, it, chain.keyOffsetBits, chain.keySizeBits)
+        }
+        for (p in chain.keyFirstPage..chain.keyLastPage) {
+            engine.feedPage(
+                prna,
+                subframe.addSeconds(1 + 2 * p),
+                buildNominalPage(ByteArray(16), 0x01, mack.copyOfRange(p * 4, p * 4 + 4))
+            )
+        }
+    }
+
+    private fun populateValidMaclt28TagInfos(
+        mack: ByteArray,
+        chain: TeslaChain,
+        prna: Int,
+        gstTag: Gst,
+        unusedCrossSvn: Int
+    ) {
+        val step = chain.tagSizeBits + 16
+        val msg = (gstTag.tow / 30) % 2
+        Bits.write(mack, chain.tagSizeBits + 12, 4, 1L)
+        fun setInfo(slot: Int, prnd: Int, adkdCode: Int, cop: Int) {
+            val infoOffset = slot * step + chain.tagSizeBits
+            Bits.write(mack, infoOffset, 8, prnd.toLong())
+            Bits.write(mack, infoOffset + 8, 4, adkdCode.toLong())
+            Bits.write(mack, infoOffset + 12, 4, cop.toLong())
+        }
+        if (msg == 0) {
+            // MACLT 28 msg 0 (slots 1..8): F00E, F00E, F00E, F00S, F00E, F00E, F12S, F00E
+            setInfo(1, unusedCrossSvn, 0, 1)
+            setInfo(2, unusedCrossSvn, 0, 1)
+            setInfo(3, unusedCrossSvn, 0, 1)
+            setInfo(4, prna, 0, 1)
+            setInfo(5, unusedCrossSvn, 0, 1)
+            setInfo(6, unusedCrossSvn, 0, 1)
+            setInfo(7, prna, 12, 1)
+            setInfo(8, unusedCrossSvn, 0, 1)
+        } else {
+            // MACLT 28 msg 1 (slots 1..8): F00E, F00E, F00S, F00E, F00E, F04S, F12S, F00E
+            setInfo(1, unusedCrossSvn, 0, 1)
+            setInfo(2, unusedCrossSvn, 0, 1)
+            setInfo(3, prna, 0, 1)
+            setInfo(4, unusedCrossSvn, 0, 1)
+            setInfo(5, unusedCrossSvn, 0, 1)
+            setInfo(6, prna, 4, 1)
+            setInfo(7, prna, 12, 1)
+            setInfo(8, unusedCrossSvn, 0, 1)
+        }
+    }
+
+    private fun buildSignedDsmKroot(
+        pkid: Int,
+        chain: TeslaChain,
+        krootStart: Gst,
+        krootBytes: ByteArray,
+        nmaHeader: NmaHeader
+    ): Pair<OsnmaPublicKey, ByteArray> {
+        require(krootStart.tow % 3600 == 0)
+        require(chain.hashFunction == HashFunction.SHA_256)
+        require(chain.macFunction == MacFunction.HMAC_SHA_256)
+        require(chain.keySizeBytes == 16 && krootBytes.size == 16)
+        require(chain.tagSizeBits == 40)
+
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(OsnmaCrypto.Curve.P256.spec)
+        val kp = kpg.generateKeyPair()
+        val pubKey = requireNotNull(
+            OsnmaPublicKey.fromPlatformKey(pkid, kp.public as ECPublicKey, KeySource.IMPORTED)
+        )
+
+        // nb = 2 -> 8 blocks (104 bytes): 13 header + 16 kroot + 64 P-256 sig + 11 padding
+        val data = ByteArray(8 * DsmAssembler.BLOCK_BYTES)
+        Bits.write(data, 0, 4, 2L)
+        Bits.write(data, 4, 4, pkid.toLong())
+        Bits.write(data, 8, 2, chain.chainId.toLong())
+        Bits.write(data, 12, 2, 0L)
+        Bits.write(data, 14, 2, 0L)
+        Bits.write(data, 16, 4, 4L)
+        Bits.write(data, 20, 4, 9L)
+        Bits.write(data, 24, 8, chain.macLookupTable.toLong())
+        Bits.write(data, 36, 12, krootStart.wn.toLong())
+        Bits.write(data, 48, 8, (krootStart.tow / 3600).toLong())
+        Bits.write(data, 56, 48, chain.alpha)
+        System.arraycopy(krootBytes, 0, data, 13, 16)
+
+        val signedMsg = DsmKroot(data).signedMessage(nmaHeader)
+        val sig = Signature.getInstance(OsnmaCrypto.Curve.P256.signatureAlgorithm)
+        sig.initSign(kp.private)
+        sig.update(signedMsg)
+        val rawSig = derToRawEcdsa(sig.sign(), OsnmaCrypto.Curve.P256.coordBytes)
+        System.arraycopy(rawSig, 0, data, 29, 64)
+
+        val filled = DsmKroot(data).withFilledPadding(nmaHeader)
+        val dsm = DsmKroot(filled)
+        assertTrue(dsm.paddingOk(nmaHeader))
+        assertTrue(
+            OsnmaCrypto.verifyEcdsa(
+                OsnmaCrypto.Curve.P256,
+                pubKey.key,
+                dsm.signedMessage(nmaHeader),
+                dsm.signature!!
+            )
+        )
+        return pubKey to filled
+    }
+
+    private fun derToRawEcdsa(der: ByteArray, coordBytes: Int): ByteArray {
+        var pos = 0
+        assertEquals(0x30, der[pos++].toInt() and 0xFF)
+        val seqLenByte = der[pos++].toInt() and 0xFF
+        if ((seqLenByte and 0x80) != 0) pos += seqLenByte and 0x7F
+        val out = ByteArray(2 * coordBytes)
+        for (part in 0 until 2) {
+            assertEquals(0x02, der[pos++].toInt() and 0xFF)
+            val len = der[pos++].toInt() and 0xFF
+            val value = der.copyOfRange(pos, pos + len)
+            pos += len
+            val trimmed = if (value.size > coordBytes) {
+                value.copyOfRange(value.size - coordBytes, value.size)
+            } else {
+                value
+            }
+            System.arraycopy(
+                trimmed,
+                0,
+                out,
+                part * coordBytes + (coordBytes - trimmed.size),
+                trimmed.size
+            )
+        }
+        return out
     }
 
     private fun buildSyntheticAlertDsmPkr(): Pair<ByteArray, ByteArray> {

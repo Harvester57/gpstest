@@ -164,7 +164,10 @@ class OsnmaEngine internal constructor(
     private val heldBackDsm = LinkedHashMap<Int, HeldBackDsm>()
 
     // Status tracking
-    private var sessionStartGst: Gst? = null
+    private var sessionStartFullGst: Gst? = null
+    private var sessionStartSlowMacGst: Gst? = null
+    private var storedPruned = false
+    private val triedStoredTags = HashMap<Gst, HashSet<Long>>()
     private var latestGst: Gst? = null
     private var lastHeader: NmaHeader? = null
     private var lastHeaderAuthenticated = false
@@ -299,10 +302,18 @@ class OsnmaEngine internal constructor(
             return false
         }
         stats.pages++
-        if (timeCertain && sessionStartGst == null) {
-            sessionStartGst = gst
-            if (config.navDataCandidates) {
-                navData.pruneStoredAtSessionStart(gst.subframe())
+        if (timeCertain && timeSync != TimeSync.NONE) {
+            if (sessionStartSlowMacGst == null) {
+                sessionStartSlowMacGst = gst
+            }
+            if (timeSync == TimeSync.FULL && sessionStartFullGst == null) {
+                sessionStartFullGst = gst
+            }
+            if (!storedPruned) {
+                storedPruned = true
+                if (config.navDataCandidates) {
+                    navData.pruneStoredAtSessionStart(gst.subframe())
+                }
             }
         }
         if (latestGst.let { it == null || gst > it }) latestGst = gst
@@ -896,6 +907,7 @@ class OsnmaEngine internal constructor(
         warmStart = false
         heldBackDsm.clear()
         navData.clearStored()
+        triedStoredTags.clear()
         listener?.onAlertMessage()
     }
 
@@ -1407,14 +1419,21 @@ class OsnmaEngine internal constructor(
         )
     }
 
-    private fun isFixedBeforeKeyDisclosure(sessionStart: Gst, key: TeslaKey): Boolean {
-        val marginSeconds = when (timeSync) {
-            TimeSync.FULL -> 2L * TimeSync.FULL_MAX_OFFSET_SECONDS
-            TimeSync.SLOW_MAC_ONLY -> 2L * TimeSync.SLOW_MAC_MAX_OFFSET_SECONDS
-            TimeSync.NONE -> return false
+    private fun isFixedBeforeKeyDisclosure(key: TeslaKey): Boolean {
+        val keyDisclosure = key.gstSubframe.addSeconds(2L * key.chain.keyFirstPage + 1).totalSeconds
+        val fullMargin = 2L * TimeSync.FULL_MAX_OFFSET_SECONDS
+        val slowMargin = 2L * TimeSync.SLOW_MAC_MAX_OFFSET_SECONDS
+        return when (timeSync) {
+            TimeSync.FULL ->
+                (sessionStartFullGst != null &&
+                    sessionStartFullGst!!.totalSeconds < keyDisclosure - fullMargin) ||
+                    (sessionStartSlowMacGst != null &&
+                        sessionStartSlowMacGst!!.totalSeconds < keyDisclosure - slowMargin)
+            TimeSync.SLOW_MAC_ONLY ->
+                sessionStartSlowMacGst != null &&
+                    sessionStartSlowMacGst!!.totalSeconds < keyDisclosure - slowMargin
+            TimeSync.NONE -> false
         }
-        val keyDisclosure = key.gstSubframe.addSeconds(2L * key.chain.keyFirstPage + 1)
-        return sessionStart.totalSeconds < keyDisclosure.totalSeconds - marginSeconds
     }
 
     private fun verifyStoredCandidateFor(
@@ -1434,13 +1453,21 @@ class OsnmaEngine internal constructor(
         hasLiveNav: Boolean
     ) {
         if (adkd != Adkd.INAV_CED && adkd != Adkd.SLOW_MAC) return
-        val sessionStart = sessionStartGst ?: return
-        if (!isFixedBeforeKeyDisclosure(sessionStart, key)) return
+        if (!isFixedBeforeKeyDisclosure(key)) return
         val stored = navData.storedCandidate(prnd) ?: return
-        if (hasLiveNav && !NavDataStore.copCovers(gstTag, cop, stored.lastSubframe)) return
-        val ageSeconds = gstNav.totalSeconds - stored.lastSubframe.totalSeconds
-        if (ageSeconds !in 0..NavDataStore.MAX_STORED_AGE_SECONDS) return
+        if (hasLiveNav && !NavDataStore.copCovers(gstTag, cop, stored.effectiveSubframe)) return
+        val ageSeconds = gstNav.totalSeconds - stored.effectiveSubframe.totalSeconds
+        if (ageSeconds !in -Gst.SECS_PER_SUBFRAME.toLong()..NavDataStore.MAX_STORED_AGE_SECONDS) {
+            return
+        }
         if (navData.wasCandidateRejected(prnd, stored.bits, gstTag)) return
+
+        val tagKey = (adkd.ordinal.toLong() shl 16) or (prna.toLong() shl 8) or ctr.toLong()
+        if (!triedStoredTags.getOrPut(gstTag) { HashSet() }.add(tagKey)) return
+        val oldestSeconds = gstTag.totalSeconds - PAGE_STORE_DEPTH.toLong() * Gst.SECS_PER_SUBFRAME
+        if (oldestSeconds > 0) {
+            triedStoredTags.keys.removeAll { it.totalSeconds < oldestSeconds }
+        }
 
         val ok = key.verifyTag(
             mack.data, tagOffset, tagLength, gstTag, tagPrnd, prna, ctr, nmaStatus, stored.bits,
@@ -1508,11 +1535,14 @@ class OsnmaEngine internal constructor(
     internal val optimizationStatistics: OsnmaOptimizationStats
         get() = optStats.copy()
 
-    internal fun cedAuthenticatedFromStored(svn: Int): Boolean =
+    internal fun hasStoredCedAuth(svn: Int): Boolean =
         satellites[svn]?.ced?.fromStored == true
 
-    internal fun cedAuthenticatedFromLive(svn: Int): Boolean =
+    internal fun hasLiveCedAuth(svn: Int): Boolean =
         satellites[svn]?.ced?.fromLive == true
+
+    internal fun authenticatedCedBits(svn: Int): ByteArray? =
+        satellites[svn]?.ced?.data?.copyOf()
 
     fun status(): OsnmaStatus {
         val now = latestGst
@@ -1521,10 +1551,8 @@ class OsnmaEngine internal constructor(
             val latestCed = now?.let { navData.cedAndStatus(svn, it.subframe()) }
             val storedCed = if (config.navDataCandidates) navData.storedCandidate(svn) else null
             val storedWithinAge = storedCed != null && now != null &&
-                now.subframe().totalSeconds - maxOf(
-                    storedCed.lastSubframe,
-                    storedCed.lastVerifiedNavGst ?: storedCed.lastSubframe
-                ).totalSeconds in 0..NavDataStore.MAX_STORED_AGE_SECONDS
+                now.subframe().totalSeconds - storedCed.effectiveSubframe.totalSeconds in
+                0..NavDataStore.MAX_STORED_AGE_SECONDS
             val ced = s.ced
             val cedCurrent = when {
                 ced == null || s.lastPageGst == null -> false
